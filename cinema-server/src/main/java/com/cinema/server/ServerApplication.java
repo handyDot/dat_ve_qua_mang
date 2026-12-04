@@ -24,6 +24,8 @@ import com.cinema.server.service.PasswordHasher;
 import com.cinema.server.service.SeatHoldExpirationTask;
 import com.cinema.server.service.TicketManager;
 import com.cinema.shared.enums.PaymentMethod;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.EnumMap;
@@ -31,35 +33,38 @@ import java.util.Map;
 
 /**
  * Điểm khởi chạy chính (Entry Point) của ứng dụng Cinema Server.
- * Lắp ráp cấu hình, SQL Server pool, xác thực, đặt vé, cổng thanh toán, Email/SMS và TCP Socket Server.
+ * Lắp ráp cấu hình, SQL Server pool, xác thực, đặt vé, cổng thanh toán,
+ * Email/SMS và TCP Socket Server.
  */
 public class ServerApplication {
 
+    private static final Logger log = LoggerFactory.getLogger(ServerApplication.class);
+
     public static void main(String[] args) {
-        System.out.println("====================================================");
-        System.out.println("  CINEMA TICKET BOOKING SERVER - STARTING UP...     ");
-        System.out.println("====================================================");
+        log.info("====================================================");
+        log.info("  CINEMA TICKET BOOKING SERVER - STARTING UP...     ");
+        log.info("====================================================");
 
         AppConfig config = new AppConfig();
         DatabaseManager databaseManager;
         try {
             databaseManager = new DatabaseManager(config);
         } catch (Exception e) {
-            System.err.println("[ServerApplication] Không thể khởi tạo kết nối SQL Server (" + config.getDbJdbcUrl() + ").");
-            System.err.println("[ServerApplication] Chi tiết lỗi: " + e.getMessage());
-            System.err.println("[ServerApplication] Hãy chắc chắn bạn đã chạy cinema_booking_db.sql trên đúng SQL Server instance ở "
-                    + config.getDbHost() + ":" + config.getDbPort() + ".");
+            log.error("Không thể khởi tạo kết nối SQL Server ({}). Chi tiết: {}",
+                    config.getDbJdbcUrl(), e.getMessage());
+            log.error("Hãy chắc chắn bạn đã chạy cinema_booking_db.sql trên đúng SQL Server instance ở {}:{}.",
+                    config.getDbHost(), config.getDbPort());
             System.exit(1);
             return;
         }
 
         if (!databaseManager.isHealthy()) {
-            System.err.println("[ServerApplication] Không thể kết nối tới SQL Server (" + config.getDbJdbcUrl() + ").");
+            log.error("Không thể kết nối tới SQL Server ({}).", config.getDbJdbcUrl());
             databaseManager.close();
             System.exit(1);
             return;
         }
-        System.out.println("[ServerApplication] Kết nối SQL Server thành công: " + config.getDbName());
+        log.info("Kết nối SQL Server thành công: {}", config.getDbName());
 
         // Tầng Repository
         MovieRepository movieRepository = new MovieRepository(databaseManager);
@@ -70,7 +75,12 @@ public class ServerApplication {
 
         // Tầng Integration (Payment, Email, SMS)
         Map<PaymentMethod, PaymentGateway> paymentGateways = new EnumMap<>(PaymentMethod.class);
-        paymentGateways.put(PaymentMethod.MOCK, new MockPaymentGateway(config));
+        if (config.isMockPaymentEnabled()) {
+            paymentGateways.put(PaymentMethod.MOCK, new MockPaymentGateway(config));
+            log.info("Cổng thanh toán MOCK đang được bật (payment.mode=MOCK).");
+        } else {
+            log.info("Cổng thanh toán MOCK đã tắt (payment.mode={}).", config.getPaymentMode());
+        }
         paymentGateways.put(PaymentMethod.VNPAY, new VnPayGateway(config));
         paymentGateways.put(PaymentMethod.MOMO, new MoMoGateway(config));
 
@@ -83,14 +93,14 @@ public class ServerApplication {
         sessionRegistry.addListener(new ClientSessionRegistry.SessionListener() {
             @Override
             public void onClientConnected(String clientId, String remoteAddress) {
-                System.out.println("[SocketServer] Client kết nối: " + clientId + " (" + remoteAddress
-                        + ") | Đang online: " + sessionRegistry.getOnlineCount());
+                log.info("Client kết nối: {} ({}) | Đang online: {}",
+                        clientId, remoteAddress, sessionRegistry.getOnlineCount());
             }
 
             @Override
             public void onClientDisconnected(String clientId) {
-                System.out.println("[SocketServer] Client ngắt kết nối: " + clientId
-                        + " | Đang online: " + sessionRegistry.getOnlineCount());
+                log.info("Client ngắt kết nối: {} | Đang online: {}",
+                        clientId, sessionRegistry.getOnlineCount());
             }
         });
         AuthService authService = new AuthService(userRepository, new PasswordHasher());
@@ -99,53 +109,51 @@ public class ServerApplication {
                 showtimeRepository,
                 seatRepository,
                 sessionRegistry,
-                config.getSeatHoldDurationSeconds()
-        );
+                config.getSeatHoldDurationSeconds(),
+                config.getMaxSeatsPerHold());
         BookingService bookingService = new BookingService(
                 bookingRepository,
                 ticketManager,
                 sessionRegistry,
                 paymentGateways,
-                notificationDispatcher
-        );
+                notificationDispatcher);
         ticketManager.setLifecycleListener(bookingService);
 
         PaymentCallbackServer callbackServer = new PaymentCallbackServer(
                 config.getPaymentCallbackPort(),
                 paymentGateways,
-                bookingService::handlePaymentCallback
-        );
+                bookingService::handlePaymentCallback);
         SeatHoldExpirationTask expirationTask = new SeatHoldExpirationTask(
                 ticketManager,
-                config.getSeatCleanupIntervalSeconds()
-        );
+                config.getSeatCleanupIntervalSeconds());
         SocketServer socketServer = new SocketServer(
                 config.getServerHost(),
                 config.getServerPort(),
                 ticketManager,
                 sessionRegistry,
                 bookingService,
-                authService
-        );
+                authService,
+                config.isRequireAuthForBooking(),
+                config.getServerThreadPoolSize(),
+                config.getClientReadTimeoutSeconds() * 1000);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.println("[ServerApplication] Đang dừng Cinema Server...");
+            log.info("Đang dừng Cinema Server...");
             socketServer.close();
             callbackServer.close();
             expirationTask.close();
             notificationDispatcher.close();
             databaseManager.close();
-            System.out.println("[ServerApplication] Đã giải phóng toàn bộ tài nguyên.");
+            log.info("Đã giải phóng toàn bộ tài nguyên.");
         }, "server-shutdown-hook"));
 
         try {
             expirationTask.start();
             callbackServer.start();
             socketServer.start();
-            System.out.println("[ServerApplication] Hệ thống sẵn sàng phục vụ (Hold TTL = "
-                    + config.getSeatHoldDurationSeconds() + "s).");
+            log.info("Hệ thống sẵn sàng phục vụ (Hold TTL = {}s).", config.getSeatHoldDurationSeconds());
         } catch (IOException e) {
-            System.err.println("[ServerApplication] Lỗi khởi động dịch vụ mạng: " + e.getMessage());
+            log.error("Lỗi khởi động dịch vụ mạng: {}", e.getMessage());
             socketServer.close();
             callbackServer.close();
             expirationTask.close();

@@ -9,6 +9,7 @@ import com.cinema.shared.exception.NetworkTimeoutException;
 import com.cinema.shared.exception.SeatHoldExpiredException;
 import com.cinema.shared.exception.TicketSoldOutException;
 import com.cinema.shared.protocol.Message;
+import com.cinema.shared.protocol.SerializationFilter;
 import com.cinema.shared.protocol.dto.BookingResultResponse;
 import com.cinema.shared.protocol.dto.SeatUpdateEvent;
 import com.cinema.shared.protocol.dto.WelcomeEvent;
@@ -20,6 +21,8 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -41,6 +44,7 @@ public class ServerConnection implements AutoCloseable {
 
     private static final int CONNECT_TIMEOUT_MS = 5_000;
     private static final long DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+    private static final long HEARTBEAT_INTERVAL_MS = 20_000;
 
     private final RequestCallbackRegistry callbackRegistry = new RequestCallbackRegistry();
     private final Object sendLock = new Object();
@@ -49,6 +53,7 @@ public class ServerConnection implements AutoCloseable {
     private ObjectOutputStream oos;
     private ObjectInputStream ois;
     private ServerListenerThread listenerThread;
+    private ScheduledExecutorService heartbeatExecutor;
     private volatile PushHandler pushHandler;
 
     private volatile String clientId;
@@ -73,6 +78,7 @@ public class ServerConnection implements AutoCloseable {
             this.oos = new ObjectOutputStream(socket.getOutputStream());
             this.oos.flush();
             this.ois = new ObjectInputStream(socket.getInputStream());
+            this.ois.setObjectInputFilter(SerializationFilter.createProtocolFilter());
 
             this.listenerThread = new ServerListenerThread(
                     ois,
@@ -103,6 +109,7 @@ public class ServerConnection implements AutoCloseable {
             this.listenerThread.start();
 
             welcomeFuture.get(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            startHeartbeat();
         } catch (TimeoutException e) {
             close();
             throw new NetworkTimeoutException("Server không phản hồi gói chào WELCOME kịp thời", e);
@@ -191,6 +198,7 @@ public class ServerConnection implements AutoCloseable {
     public synchronized void close() {
         boolean wasConnected = connected;
         connected = false;
+        stopHeartbeat();
         if (wasConnected && oos != null && socket != null && !socket.isClosed()) {
             try {
                 synchronized (sendLock) {
@@ -210,6 +218,31 @@ public class ServerConnection implements AutoCloseable {
                 socket.close();
             }
         } catch (IOException ignored) {
+        }
+    }
+
+    private void startHeartbeat() {
+        stopHeartbeat();
+        this.heartbeatExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "client-ping-heartbeat");
+            t.setDaemon(true);
+            return t;
+        });
+        this.heartbeatExecutor.scheduleAtFixedRate(() -> {
+            if (!isConnected()) {
+                return;
+            }
+            try {
+                sendRequest(MessageType.PING, null, 5_000);
+            } catch (CinemaException ignored) {
+            }
+        }, HEARTBEAT_INTERVAL_MS, HEARTBEAT_INTERVAL_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void stopHeartbeat() {
+        if (heartbeatExecutor != null) {
+            heartbeatExecutor.shutdownNow();
+            heartbeatExecutor = null;
         }
     }
 }

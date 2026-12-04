@@ -51,6 +51,54 @@ public class SeatRepository {
     }
 
     /**
+     * Đếm số ghế đang được clientId giữ trong cùng một suất chiếu (hỗ trợ giới hạn C-03).
+     */
+    public int countActiveHoldsByClient(String showtimeId, String clientId) throws SQLException {
+        if (db == null) {
+            return (int) findByShowtimeId(showtimeId).stream()
+                    .filter(s -> s.getStatus() == SeatStatus.HOLDING && clientId.equals(s.getHeldByClientId()))
+                    .count();
+        }
+        String sql = """
+                SELECT COUNT(*)
+                FROM dbo.ShowtimeSeats
+                WHERE ShowtimeId = ? AND Status = 'HOLDING' AND HeldByClientId = ?
+                """;
+        try (Connection conn = db.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, showtimeId);
+            ps.setString(2, clientId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+    }
+
+    /**
+     * Gia hạn thời gian giữ ghế khi khách bắt đầu thanh toán (C-04).
+     */
+    public void extendSeatHold(Connection conn, String showtimeId, List<String> seatIds,
+                               String clientId, Instant newExpiresAt) throws SQLException {
+        if (newExpiresAt == null || seatIds == null || seatIds.isEmpty()) {
+            return;
+        }
+        String sql = """
+                UPDATE dbo.ShowtimeSeats
+                SET HoldExpiresAt = ?
+                WHERE ShowtimeId = ? AND SeatId = ? AND Status = 'HOLDING' AND HeldByClientId = ?
+                """;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (String seatId : seatIds) {
+                DatabaseManager.setUtcInstant(ps, 1, newExpiresAt);
+                ps.setString(2, showtimeId);
+                ps.setString(3, seatId);
+                ps.setString(4, clientId);
+                ps.executeUpdate();
+            }
+        }
+    }
+
+    /**
      * Giữ toàn bộ danh sách ghế theo nguyên tắc All-or-Nothing trong một SQL Transaction.
      * Sắp xếp seatIds trước khi cập nhật để tránh deadlock khi 2 luồng đặt giao nhau.
      */
@@ -132,6 +180,143 @@ public class SeatRepository {
                         : findSpecificSeats(conn, showtimeId, releasedIds);
                 conn.commit();
                 return releasedSeats;
+            } catch (SQLException ex) {
+                DatabaseManager.rollbackQuietly(conn);
+                throw ex;
+            } finally {
+                conn.setAutoCommit(previousAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * Giải phóng toàn bộ ghế đang giữ của một Client trong một suất chiếu cụ thể (TB-01).
+     */
+    public List<Seat> releaseSeatsHeldByClientForShowtime(String clientId, String showtimeId) throws SQLException {
+        if (db == null) {
+            return releaseSeatsHeldByClient(clientId).getOrDefault(showtimeId, List.of());
+        }
+        String selectSql = """
+                SELECT ShowtimeId, SeatId, RowLabel, RowIndex, ColIndex,
+                       SeatType, Price, Status, HeldByClientId, HoldExpiresAt
+                FROM dbo.ShowtimeSeats
+                WHERE ShowtimeId = ? AND Status = 'HOLDING' AND HeldByClientId = ?
+                """;
+        String updateSql = """
+                UPDATE dbo.ShowtimeSeats
+                SET Status = 'AVAILABLE', HeldByClientId = NULL, HoldExpiresAt = NULL
+                WHERE ShowtimeId = ? AND Status = 'HOLDING' AND HeldByClientId = ?
+                """;
+
+        try (Connection conn = db.getConnection()) {
+            boolean previousAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                List<Seat> released = new ArrayList<>();
+                try (PreparedStatement selectPs = conn.prepareStatement(selectSql)) {
+                    selectPs.setString(1, showtimeId);
+                    selectPs.setString(2, clientId);
+                    try (ResultSet rs = selectPs.executeQuery()) {
+                        while (rs.next()) {
+                            Seat seat = mapRow(rs);
+                            seat.setStatus(SeatStatus.AVAILABLE);
+                            seat.setHeldByClientId(null);
+                            seat.setHoldExpiresAt(null);
+                            released.add(seat);
+                        }
+                    }
+                }
+                if (!released.isEmpty()) {
+                    try (PreparedStatement updatePs = conn.prepareStatement(updateSql)) {
+                        updatePs.setString(1, showtimeId);
+                        updatePs.setString(2, clientId);
+                        updatePs.executeUpdate();
+                    }
+                }
+                conn.commit();
+                return released;
+            } catch (SQLException ex) {
+                DatabaseManager.rollbackQuietly(conn);
+                throw ex;
+            } finally {
+                conn.setAutoCommit(previousAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * Truy vấn danh sách các suất chiếu hiện có ghế giữ đã hết hạn (TB-01).
+     * Trả về null nếu chạy với test stub không có DatabaseManager.
+     */
+    public List<String> findShowtimeIdsWithExpiredHolds(Instant now) throws SQLException {
+        if (db == null) {
+            return null;
+        }
+        String sql = """
+                SELECT DISTINCT ShowtimeId
+                FROM dbo.ShowtimeSeats
+                WHERE Status = 'HOLDING' AND HoldExpiresAt IS NOT NULL AND HoldExpiresAt <= ?
+                ORDER BY ShowtimeId ASC
+                """;
+        List<String> showtimeIds = new ArrayList<>();
+        try (Connection conn = db.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            DatabaseManager.setUtcInstant(ps, 1, now);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    showtimeIds.add(rs.getString("ShowtimeId"));
+                }
+            }
+        }
+        return showtimeIds;
+    }
+
+    /**
+     * Thu hồi ghế quá hạn cho duy nhất một suất chiếu để tránh khóa chéo toàn rạp (TB-01).
+     */
+    public List<Seat> releaseExpiredHoldsForShowtime(String showtimeId, Instant now) throws SQLException {
+        if (db == null) {
+            return releaseExpiredHolds(now).getOrDefault(showtimeId, List.of());
+        }
+        String selectSql = """
+                SELECT ShowtimeId, SeatId, RowLabel, RowIndex, ColIndex,
+                       SeatType, Price, Status, HeldByClientId, HoldExpiresAt
+                FROM dbo.ShowtimeSeats
+                WHERE ShowtimeId = ? AND Status = 'HOLDING' AND HoldExpiresAt IS NOT NULL AND HoldExpiresAt <= ?
+                """;
+        String updateSql = """
+                UPDATE dbo.ShowtimeSeats
+                SET Status = 'AVAILABLE', HeldByClientId = NULL, HoldExpiresAt = NULL
+                WHERE ShowtimeId = ? AND Status = 'HOLDING' AND HoldExpiresAt IS NOT NULL AND HoldExpiresAt <= ?
+                """;
+
+        try (Connection conn = db.getConnection()) {
+            boolean previousAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                List<Seat> released = new ArrayList<>();
+                try (PreparedStatement selectPs = conn.prepareStatement(selectSql)) {
+                    selectPs.setString(1, showtimeId);
+                    DatabaseManager.setUtcInstant(selectPs, 2, now);
+                    try (ResultSet rs = selectPs.executeQuery()) {
+                        while (rs.next()) {
+                            Seat seat = mapRow(rs);
+                            seat.setStatus(SeatStatus.AVAILABLE);
+                            seat.setHeldByClientId(null);
+                            seat.setHoldExpiresAt(null);
+                            released.add(seat);
+                        }
+                    }
+                }
+                if (!released.isEmpty()) {
+                    try (PreparedStatement updatePs = conn.prepareStatement(updateSql)) {
+                        updatePs.setString(1, showtimeId);
+                        DatabaseManager.setUtcInstant(updatePs, 2, now);
+                        updatePs.executeUpdate();
+                    }
+                }
+                conn.commit();
+                return released;
             } catch (SQLException ex) {
                 DatabaseManager.rollbackQuietly(conn);
                 throw ex;

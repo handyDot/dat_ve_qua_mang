@@ -17,7 +17,9 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -55,8 +57,8 @@ public class MoMoGateway implements PaymentGateway {
         String requestId = UUID.randomUUID().toString();
         String amountStr = String.valueOf(amount.longValue());
         String info = orderInfo != null ? orderInfo : "Thanh toan ve xem phim " + bookingId;
-        String redirectUrl = "http://localhost:" + config.getPaymentCallbackPort() + "/api/payment/momo-return";
-        String ipnUrl = "http://localhost:" + config.getPaymentCallbackPort() + "/api/payment/momo-ipn";
+        String redirectUrl = config.getMoMoReturnUrl();
+        String ipnUrl = config.getMoMoIpnUrl();
         String requestType = "captureWallet";
         String extraData = "";
 
@@ -135,16 +137,31 @@ public class MoMoGateway implements PaymentGateway {
                 + "&resultCode=" + params.getOrDefault("resultCode", "")
                 + "&transId=" + params.getOrDefault("transId", "");
         String expectedSig = hmacSha256(secretKey, rawSignature);
-        boolean validSig = expectedSig.equalsIgnoreCase(receivedSig);
+        boolean validSig = MessageDigest.isEqual(
+                expectedSig.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8),
+                receivedSig.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8));
         boolean success = validSig && "0".equals(params.get("resultCode"));
 
+        BigDecimal paidAmount = parseMoMoAmount(params.get("amount"));
         return new PaymentCallbackResult(
                 validSig,
                 success,
                 orderId,
                 params.get("transId"),
+                paidAmount,
                 success ? "Thanh toán MoMo thành công" : params.getOrDefault("message", "Thanh toán MoMo thất bại")
         );
+    }
+
+    private BigDecimal parseMoMoAmount(String rawAmount) {
+        if (rawAmount == null || rawAmount.isBlank()) {
+            return null;
+        }
+        try {
+            return new BigDecimal(rawAmount.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     static String hmacSha256(String key, String data) {

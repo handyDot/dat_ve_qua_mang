@@ -4,10 +4,12 @@ import com.cinema.server.service.AuthService;
 import com.cinema.server.service.TicketManager;
 import com.cinema.shared.enums.ErrorCode;
 import com.cinema.shared.enums.MessageType;
+import com.cinema.shared.exception.AuthException;
 import com.cinema.shared.exception.CinemaException;
 import com.cinema.shared.exception.InvalidBookingException;
 import com.cinema.shared.model.User;
 import com.cinema.shared.protocol.Message;
+import com.cinema.shared.protocol.SerializationFilter;
 import com.cinema.shared.protocol.dto.AuthResponse;
 import com.cinema.shared.protocol.dto.BookingResultResponse;
 import com.cinema.shared.protocol.dto.ConfirmBookingRequest;
@@ -18,6 +20,8 @@ import com.cinema.shared.protocol.dto.PaymentInitResponse;
 import com.cinema.shared.protocol.dto.RegisterRequest;
 import com.cinema.shared.protocol.dto.ReleaseSeatRequest;
 import com.cinema.shared.protocol.dto.WelcomeEvent;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -25,21 +29,27 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.net.Socket;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 
 /**
  * Luồng xử lý riêng cho từng kết nối Client qua TCP Socket.
- * Đảm bảo khởi tạo ObjectOutputStream trước ObjectInputStream và gọi reset() khi gửi.
+ * Có hàng đợi gửi bất đồng bộ và luồng ghi riêng để Client chậm không làm nghẽn broadcast (TB-03).
  */
 public class ClientHandler implements Runnable {
 
-    /**
-     * Hook điều phối các lệnh đặt vé & thanh toán sang BookingService.
-     */
+    private static final Logger log = LoggerFactory.getLogger(ClientHandler.class);
+    private static final int MAX_OUTBOUND_QUEUE_SIZE = 128;
+
     public interface BookingCommandDelegate {
         PaymentInitResponse initPayment(ConfirmBookingRequest request, String clientId) throws CinemaException;
+
         BookingResultResponse confirmPayment(String bookingId, String clientId) throws CinemaException;
-        BookingResultResponse checkPaymentStatus(String bookingId, String clientId) throws CinemaException;
+
+        BookingResultResponse checkPaymentStatus(String bookingId, String clientId, String userId) throws CinemaException;
+
         boolean cancelBooking(String bookingId, String clientId) throws CinemaException;
     }
 
@@ -49,10 +59,12 @@ public class ClientHandler implements Runnable {
     private final ClientSessionRegistry sessionRegistry;
     private final BookingCommandDelegate bookingDelegate;
     private final AuthService authService;
-    private final Object sendLock = new Object();
+    private final boolean requireAuthForBooking;
+    private final BlockingQueue<Message> outboundQueue = new LinkedBlockingQueue<>(MAX_OUTBOUND_QUEUE_SIZE);
 
     private ObjectOutputStream oos;
     private ObjectInputStream ois;
+    private Thread writerThread;
     private volatile User authenticatedUser;
     private volatile boolean active = true;
 
@@ -61,12 +73,22 @@ public class ClientHandler implements Runnable {
                          ClientSessionRegistry sessionRegistry,
                          BookingCommandDelegate bookingDelegate,
                          AuthService authService) {
+        this(socket, ticketManager, sessionRegistry, bookingDelegate, authService, false);
+    }
+
+    public ClientHandler(Socket socket,
+                         TicketManager ticketManager,
+                         ClientSessionRegistry sessionRegistry,
+                         BookingCommandDelegate bookingDelegate,
+                         AuthService authService,
+                         boolean requireAuthForBooking) {
         this.clientId = "CLI-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
         this.socket = socket;
         this.ticketManager = ticketManager;
         this.sessionRegistry = sessionRegistry;
         this.bookingDelegate = bookingDelegate;
         this.authService = authService;
+        this.requireAuthForBooking = requireAuthForBooking;
     }
 
     public String getClientId() {
@@ -79,13 +101,24 @@ public class ClientHandler implements Runnable {
                 : "unknown";
     }
 
+    public String getRemoteIp() {
+        return socket.getInetAddress() != null
+                ? socket.getInetAddress().getHostAddress()
+                : "unknown";
+    }
+
     @Override
     public void run() {
         try {
-            // BẮT BUỘC: tạo ObjectOutputStream và flush() TRƯỚC ObjectInputStream để tránh deadlock
+            // Tạo ObjectOutputStream và flush() trước ObjectInputStream để tránh deadlock
             this.oos = new ObjectOutputStream(socket.getOutputStream());
             this.oos.flush();
             this.ois = new ObjectInputStream(socket.getInputStream());
+            this.ois.setObjectInputFilter(SerializationFilter.createProtocolFilter());
+
+            this.writerThread = new Thread(this::writeLoop, "client-writer-" + clientId);
+            this.writerThread.setDaemon(true);
+            this.writerThread.start();
 
             sessionRegistry.register(this);
 
@@ -108,12 +141,32 @@ public class ClientHandler implements Runnable {
                     sendMessageSafely(response);
                 }
             }
+        } catch (SocketTimeoutException e) {
+            log.info("[{}] Ngắt kết nối do quá thời gian chờ đọc (idle timeout).", clientId);
         } catch (EOFException | SocketException ignored) {
             // Client đóng kết nối bình thường hoặc mất mạng đột ngột
         } catch (IOException | ClassNotFoundException e) {
-            System.err.println("[ClientHandler:" + clientId + "] Lỗi đọc gói tin: " + e.getMessage());
+            log.warn("[{}] Lỗi đọc gói tin: {}", clientId, e.getMessage());
         } finally {
             cleanup();
+        }
+    }
+
+    private void writeLoop() {
+        try {
+            while (active && !socket.isClosed()) {
+                Message message = outboundQueue.take();
+                oos.reset();
+                oos.writeObject(message);
+                oos.flush();
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } catch (IOException e) {
+            if (active) {
+                log.warn("[{}] Lỗi ghi gói tin tới Client: {}", clientId, e.getMessage());
+            }
+            closeQuietly();
         }
     }
 
@@ -121,7 +174,7 @@ public class ClientHandler implements Runnable {
         String requestId = request.getRequestId();
         MessageType type = request.getType();
         if (type == null) {
-            return Message.error(requestId, MessageType.PONG, ErrorCode.INVALID_REQUEST, "Thiếu MessageType");
+            return Message.error(requestId, null, ErrorCode.INVALID_REQUEST, "Thiếu MessageType");
         }
 
         try {
@@ -140,7 +193,7 @@ public class ClientHandler implements Runnable {
                 case LOGIN -> {
                     ensureAuthService();
                     LoginRequest loginReq = requirePayload(request, LoginRequest.class);
-                    User loggedIn = authService.login(loginReq);
+                    User loggedIn = authService.login(loginReq, getRemoteIp());
                     this.authenticatedUser = loggedIn;
                     sessionRegistry.setAuthenticatedUser(clientId, loggedIn);
                     yield Message.ok(requestId, type, new AuthResponse(loggedIn, clientId));
@@ -166,6 +219,7 @@ public class ClientHandler implements Runnable {
                 }
 
                 case HOLD_SEATS -> {
+                    ensureAuthenticatedForBooking();
                     HoldSeatRequest holdReq = requirePayload(request, HoldSeatRequest.class);
                     HoldSeatResponse holdRes = ticketManager.holdSeats(
                             holdReq.getShowtimeId(), holdReq.getSeatIds(), clientId);
@@ -173,6 +227,7 @@ public class ClientHandler implements Runnable {
                 }
 
                 case RELEASE_SEATS -> {
+                    ensureAuthenticatedForBooking();
                     ReleaseSeatRequest releaseReq = requirePayload(request, ReleaseSeatRequest.class);
                     boolean released = ticketManager.releaseSeats(
                             releaseReq.getShowtimeId(), releaseReq.getSeatIds(), clientId);
@@ -180,27 +235,32 @@ public class ClientHandler implements Runnable {
                 }
 
                 case INIT_PAYMENT -> {
+                    ensureAuthenticatedForBooking();
                     ensureBookingDelegate();
                     ConfirmBookingRequest confirmReq = requirePayload(request, ConfirmBookingRequest.class);
-                    if (confirmReq.getCustomer() == null && authenticatedUser != null) {
+                    if (authenticatedUser != null) {
                         confirmReq.setCustomer(authenticatedUser);
                     }
                     yield Message.ok(requestId, type, bookingDelegate.initPayment(confirmReq, clientId));
                 }
 
                 case CONFIRM_PAYMENT -> {
+                    ensureAuthenticatedForBooking();
                     ensureBookingDelegate();
                     String bookingId = requirePayload(request, String.class);
                     yield Message.ok(requestId, type, bookingDelegate.confirmPayment(bookingId, clientId));
                 }
 
                 case CHECK_PAYMENT_STATUS -> {
+                    ensureAuthenticatedForBooking();
                     ensureBookingDelegate();
                     String bookingId = requirePayload(request, String.class);
-                    yield Message.ok(requestId, type, bookingDelegate.checkPaymentStatus(bookingId, clientId));
+                    String userId = authenticatedUser != null ? authenticatedUser.getId() : null;
+                    yield Message.ok(requestId, type, bookingDelegate.checkPaymentStatus(bookingId, clientId, userId));
                 }
 
                 case CANCEL_BOOKING -> {
+                    ensureAuthenticatedForBooking();
                     ensureBookingDelegate();
                     String bookingId = requirePayload(request, String.class);
                     yield Message.ok(requestId, type, bookingDelegate.cancelBooking(bookingId, clientId));
@@ -212,9 +272,13 @@ public class ClientHandler implements Runnable {
         } catch (CinemaException ex) {
             return Message.error(requestId, type, ex.getErrorCode(), ex.getMessage(), ex.getAffectedSeatIds());
         } catch (ClassCastException ex) {
-            return Message.error(requestId, type, ErrorCode.INVALID_REQUEST, "Sai kiểu dữ liệu payload cho lệnh " + type);
+            return Message.error(requestId, type, ErrorCode.INVALID_REQUEST,
+                    "Sai kiểu dữ liệu payload cho lệnh " + type);
         } catch (Exception ex) {
-            return Message.error(requestId, type, ErrorCode.SERVER_ERROR, "Lỗi xử lý máy chủ: " + ex.getMessage());
+            // TB-05: Chỉ ghi log chi tiết ở Server, trả về Client thông báo chung
+            log.error("[{}] Lỗi nội bộ khi xử lý {}: {} - {}", clientId, type, ex.getClass().getName(), ex.getMessage());
+            return Message.error(requestId, type, ErrorCode.SERVER_ERROR,
+                    "Đã xảy ra lỗi xử lý trên máy chủ. Vui lòng thử lại sau.");
         }
     }
 
@@ -238,29 +302,34 @@ public class ClientHandler implements Runnable {
         }
     }
 
+    private void ensureAuthenticatedForBooking() throws AuthException {
+        if (requireAuthForBooking && authenticatedUser == null) {
+            throw new AuthException(ErrorCode.UNAUTHORIZED, "Vui lòng đăng nhập trước khi giữ ghế hoặc đặt vé");
+        }
+    }
+
     /**
-     * Gửi gói tin xuống Client an toàn đa luồng.
-     * Gọi oos.reset() để tránh lỗi ObjectOutputStream gửi lại bản cache cũ của Seat.
+     * Đẩy gói tin vào hàng đợi gửi riêng của Client (non-blocking).
+     * Nếu Client quá chậm làm đầy hàng đợi -> ngắt kết nối Client đó để bảo vệ toàn hệ thống (TB-03).
      */
     public boolean sendMessageSafely(Message message) {
-        if (!active || socket.isClosed() || oos == null) {
+        if (!active || socket.isClosed() || message == null) {
             return false;
         }
-        synchronized (sendLock) {
-            try {
-                oos.reset();
-                oos.writeObject(message);
-                oos.flush();
-                return true;
-            } catch (IOException e) {
-                active = false;
-                return false;
-            }
+        boolean enqueued = outboundQueue.offer(message);
+        if (!enqueued) {
+            log.warn("[{}] Hàng đợi gửi bị đầy do Client đọc quá chậm, đóng kết nối.", clientId);
+            closeQuietly();
+            return false;
         }
+        return true;
     }
 
     public void closeQuietly() {
         active = false;
+        if (writerThread != null) {
+            writerThread.interrupt();
+        }
         try {
             if (socket != null && !socket.isClosed()) {
                 socket.close();
@@ -272,6 +341,10 @@ public class ClientHandler implements Runnable {
     private void cleanup() {
         active = false;
         authenticatedUser = null;
+        outboundQueue.clear();
+        if (writerThread != null) {
+            writerThread.interrupt();
+        }
         sessionRegistry.unregister(clientId);
         ticketManager.releaseAllSeatsForClient(clientId);
         try {

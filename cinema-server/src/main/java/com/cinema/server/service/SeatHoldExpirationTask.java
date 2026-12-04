@@ -1,5 +1,8 @@
 package com.cinema.server.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -8,6 +11,8 @@ import java.util.concurrent.TimeUnit;
  * Tác vụ chạy định kỳ ở nền để thu hồi các ghế HOLDING đã quá thời gian giữ chỗ.
  */
 public class SeatHoldExpirationTask implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(SeatHoldExpirationTask.class);
 
     private final TicketManager ticketManager;
     private final long intervalMillis;
@@ -32,10 +37,10 @@ public class SeatHoldExpirationTask implements AutoCloseable {
             try {
                 int released = ticketManager.releaseExpiredHolds();
                 if (released > 0) {
-                    System.out.println("[SeatHoldExpirationTask] Đã giải phóng " + released + " ghế hết hạn giữ.");
+                    log.info("Đã giải phóng {} ghế hết hạn giữ.", released);
                 }
             } catch (Exception e) {
-                System.err.println("[SeatHoldExpirationTask] Lỗi không mong muốn: " + e.getMessage());
+                log.error("Lỗi không mong muốn khi quét ghế hết hạn", e);
             }
         }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
     }

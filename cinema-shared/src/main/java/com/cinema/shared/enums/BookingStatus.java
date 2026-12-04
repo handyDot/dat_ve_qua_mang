@@ -6,6 +6,7 @@ package com.cinema.shared.enums;
 public enum BookingStatus {
     PENDING_PAYMENT,
     PAID,
+    PAID_EXPIRED,
     CANCELLED,
     EXPIRED,
     FAILED

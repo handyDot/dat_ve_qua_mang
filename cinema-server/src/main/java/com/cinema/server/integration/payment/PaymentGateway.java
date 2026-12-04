@@ -15,7 +15,12 @@ public interface PaymentGateway {
     }
 
     record PaymentCallbackResult(boolean validSignature, boolean success,
-                                 String bookingId, String transactionCode, String message) {
+                                 String bookingId, String transactionCode,
+                                 BigDecimal paidAmount, String message) {
+        public PaymentCallbackResult(boolean validSignature, boolean success,
+                                     String bookingId, String transactionCode, String message) {
+            this(validSignature, success, bookingId, transactionCode, null, message);
+        }
     }
 
     PaymentMethod getSupportedMethod();

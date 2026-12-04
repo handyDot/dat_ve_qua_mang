@@ -12,15 +12,20 @@ import com.cinema.shared.exception.CinemaException;
 import com.cinema.shared.exception.InvalidBookingException;
 import com.cinema.shared.exception.SeatHoldExpiredException;
 import com.cinema.shared.model.Seat;
+import com.cinema.shared.model.Ticket;
 import com.cinema.shared.model.User;
 import com.cinema.shared.protocol.Message;
 import com.cinema.shared.protocol.dto.BookingResultResponse;
 import com.cinema.shared.protocol.dto.ConfirmBookingRequest;
 import com.cinema.shared.protocol.dto.PaymentInitResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -28,13 +33,17 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Điều phối nghiệp vụ đặt vé:
- * khởi tạo cổng thanh toán, chốt vé BOOKED dưới khóa đồng bộ showtimeLock,
- * phát sóng cập nhật và kích hoạt gửi Email QR / SMS bất đồng bộ.
+ * khởi tạo cổng thanh toán, đồng bộ thời hạn giữ ghế, chốt vé BOOKED dưới khóa showtimeLock
+ * với idempotency chống callback trùng lặp, đối chiếu số tiền và khôi phục đơn từ SQL Server.
  */
 public class BookingService implements ClientHandler.BookingCommandDelegate, TicketManager.SeatLifecycleListener {
 
+    private static final Logger log = LoggerFactory.getLogger(BookingService.class);
+    private static final int MAX_COMPLETED_CACHE_SIZE = 500;
+
     private record PendingBookingContext(
             String bookingId,
+            String userId,
             String showtimeId,
             List<String> seatIds,
             String clientId,
@@ -45,19 +54,34 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
     ) {
     }
 
+    private record CompletedBookingCacheEntry(
+            BookingResultResponse response,
+            String userId,
+            String clientId
+    ) {
+    }
+
     private final BookingRepository bookingRepository;
     private final TicketManager ticketManager;
     private final ClientSessionRegistry sessionRegistry;
     private final Map<PaymentMethod, PaymentGateway> paymentGateways;
     private final NotificationDispatcher notificationDispatcher;
+    private final boolean mockPaymentEnabled;
 
     private final ConcurrentHashMap<String, PendingBookingContext> pendingBookings = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, BookingResultResponse> completedBookings = new ConcurrentHashMap<>();
+    private final Map<String, CompletedBookingCacheEntry> completedBookings = Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CompletedBookingCacheEntry> eldest) {
+                    return size() > MAX_COMPLETED_CACHE_SIZE;
+                }
+            }
+    );
 
     public BookingService(BookingRepository bookingRepository,
                           TicketManager ticketManager,
                           ClientSessionRegistry sessionRegistry) {
-        this(bookingRepository, ticketManager, sessionRegistry, Map.of(), null);
+        this(bookingRepository, ticketManager, sessionRegistry, Map.of(), null, true);
     }
 
     public BookingService(BookingRepository bookingRepository,
@@ -65,11 +89,22 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
                           ClientSessionRegistry sessionRegistry,
                           Map<PaymentMethod, PaymentGateway> paymentGateways,
                           NotificationDispatcher notificationDispatcher) {
+        this(bookingRepository, ticketManager, sessionRegistry, paymentGateways, notificationDispatcher,
+                paymentGateways != null && paymentGateways.containsKey(PaymentMethod.MOCK));
+    }
+
+    public BookingService(BookingRepository bookingRepository,
+                          TicketManager ticketManager,
+                          ClientSessionRegistry sessionRegistry,
+                          Map<PaymentMethod, PaymentGateway> paymentGateways,
+                          NotificationDispatcher notificationDispatcher,
+                          boolean mockPaymentEnabled) {
         this.bookingRepository = bookingRepository;
         this.ticketManager = ticketManager;
         this.sessionRegistry = sessionRegistry;
         this.paymentGateways = paymentGateways != null ? paymentGateways : Map.of();
         this.notificationDispatcher = notificationDispatcher;
+        this.mockPaymentEnabled = mockPaymentEnabled;
     }
 
     @Override
@@ -80,6 +115,18 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         List<String> seatIds = request.getSeatIds().stream().distinct().sorted().toList();
         PaymentMethod method = request.getPaymentMethod() != null ? request.getPaymentMethod() : PaymentMethod.MOCK;
 
+        if (method == PaymentMethod.MOCK && !mockPaymentEnabled) {
+            throw new InvalidBookingException(ErrorCode.PAYMENT_FAILED,
+                    "Thanh toán giả lập (MOCK) đã bị tắt trên máy chủ");
+        }
+        if (method != PaymentMethod.MOCK && !paymentGateways.containsKey(method)) {
+            throw new InvalidBookingException(ErrorCode.PAYMENT_FAILED,
+                    "Cổng thanh toán " + method + " chưa được kích hoạt");
+        }
+
+        Instant now = Instant.now();
+        Instant extendedExpiry = now.plusSeconds(ticketManager.getHoldDurationSeconds());
+
         BookingRepository.PendingBookingRecord pendingRecord;
         synchronized (ticketManager.getShowtimeLock(showtimeId)) {
             try {
@@ -89,7 +136,8 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
                         clientId,
                         request.getCustomer(),
                         method,
-                        Instant.now()
+                        now,
+                        extendedExpiry
                 );
             } catch (SQLException e) {
                 throw new CinemaException(ErrorCode.SERVER_ERROR, "Lỗi CSDL khi khởi tạo đơn đặt vé", e);
@@ -116,8 +164,13 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
             }
         }
 
+        String resolvedUserId = pendingRecord.userId() != null
+                ? pendingRecord.userId()
+                : request.getCustomer().getId();
+
         PendingBookingContext context = new PendingBookingContext(
                 pendingRecord.bookingId(),
+                resolvedUserId,
                 showtimeId,
                 seatIds,
                 clientId,
@@ -143,12 +196,16 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         if (bookingId == null || bookingId.isBlank()) {
             throw new InvalidBookingException("Mã đơn đặt vé không được để trống");
         }
-        BookingResultResponse alreadyCompleted = completedBookings.get(bookingId);
-        if (alreadyCompleted != null) {
-            return alreadyCompleted;
+        CompletedBookingCacheEntry cached = completedBookings.get(bookingId);
+        if (cached != null) {
+            if (!clientId.equals(cached.clientId())) {
+                throw new InvalidBookingException(ErrorCode.UNAUTHORIZED,
+                        "Bạn không có quyền xác nhận đơn đặt vé của phiên khác");
+            }
+            return cached.response();
         }
 
-        PendingBookingContext context = pendingBookings.get(bookingId);
+        PendingBookingContext context = findOrLoadPendingContext(bookingId);
         if (context == null) {
             throw new InvalidBookingException(ErrorCode.BOOKING_INVALID_STATE,
                     "Không tìm thấy đơn chờ thanh toán '" + bookingId + "' hoặc đơn đã hết hạn");
@@ -157,12 +214,12 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
             throw new InvalidBookingException(ErrorCode.UNAUTHORIZED,
                     "Bạn không có quyền xác nhận đơn đặt vé của phiên khác");
         }
-        if (context.paymentMethod() != PaymentMethod.MOCK) {
+        if (!mockPaymentEnabled || context.paymentMethod() != PaymentMethod.MOCK) {
             throw new InvalidBookingException(ErrorCode.PAYMENT_FAILED,
                     "Đơn thanh toán qua " + context.paymentMethod() + " phải được xác nhận qua cổng thanh toán");
         }
 
-        return completeBookingInternal(bookingId, "MOCK-" + bookingId, "CONFIRMED_MOCK");
+        return completeBookingInternal(bookingId, "MOCK-" + bookingId, "CONFIRMED_MOCK", false);
     }
 
     /**
@@ -176,9 +233,62 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
             throw new InvalidBookingException("Thiếu mã đơn đặt vé từ callback thanh toán");
         }
 
-        PendingBookingContext context = pendingBookings.get(bookingId);
-        if (!callbackResult.validSignature() || !callbackResult.success()) {
-            if (context != null && pendingBookings.remove(bookingId, context)) {
+        // NT-02: Nếu chữ ký KHÔNG hợp lệ -> từ chối ngay, tuyệt đối không đổi trạng thái đơn hay nhả ghế
+        if (!callbackResult.validSignature()) {
+            log.warn("Từ chối callback chữ ký không hợp lệ: method={}, bookingId={}", method, bookingId);
+            throw new CinemaException(ErrorCode.PAYMENT_FAILED, "Chữ ký xác thực callback không hợp lệ");
+        }
+
+        // NT-01: Nếu chế độ MOCK đã tắt, không cho callback MOCK chốt đơn
+        if (method == PaymentMethod.MOCK && !mockPaymentEnabled) {
+            throw new InvalidBookingException(ErrorCode.PAYMENT_FAILED, "Cổng thanh toán MOCK đang tắt");
+        }
+
+        // C-05: Nếu đã hoàn tất trước đó (ReturnURL/IPN đến cùng lúc) -> trả êm nếu success
+        CompletedBookingCacheEntry cachedCompleted = completedBookings.get(bookingId);
+        if (cachedCompleted != null) {
+            if (callbackResult.success()) {
+                return;
+            }
+            throw new InvalidBookingException(ErrorCode.BOOKING_INVALID_STATE, "Đơn hàng đã thanh toán trước đó");
+        }
+
+        // C-07: Tìm trong RAM hoặc khôi phục từ SQL Server nếu vừa khởi động lại
+        PendingBookingContext context = findOrLoadPendingContext(bookingId);
+        if (context == null) {
+            BookingRepository.PersistedBookingRecord persisted = loadPersistedBookingQuietly(bookingId);
+            if (persisted != null && persisted.status() == BookingStatus.PAID && callbackResult.success()) {
+                return;
+            }
+            if (persisted != null && persisted.status() == BookingStatus.EXPIRED && callbackResult.success()) {
+                handleExpiredPaidExternal(bookingId, persisted.totalAmount(), callbackResult, rawPayload);
+                return;
+            }
+            throw new InvalidBookingException(ErrorCode.BOOKING_INVALID_STATE,
+                    "Không tìm thấy đơn chờ thanh toán hợp lệ: " + bookingId);
+        }
+
+        // NT-01: Phương thức callback phải khớp với phương thức thanh toán đã chọn của đơn hàng
+        if (context.paymentMethod() != method) {
+            throw new InvalidBookingException(ErrorCode.PAYMENT_FAILED,
+                    "Phương thức callback (" + method + ") không khớp với đơn hàng (" + context.paymentMethod() + ")");
+        }
+
+        // C-06: Đối chiếu số tiền trong callback với tổng tiền đơn hàng
+        if (callbackResult.success() && callbackResult.paidAmount() != null
+                && callbackResult.paidAmount().compareTo(context.totalAmount()) != 0) {
+            log.warn("Phát hiện lệch số tiền callback đơn {}: expected={}, actual={}",
+                    bookingId, context.totalAmount(), callbackResult.paidAmount());
+            if (pendingBookings.remove(bookingId, context)) {
+                markBookingStatusQuietly(bookingId, BookingStatus.FAILED, "AMOUNT_MISMATCH");
+                ticketManager.releaseSeats(context.showtimeId(), context.seatIds(), context.clientId());
+            }
+            throw new CinemaException(ErrorCode.PAYMENT_FAILED, "Số tiền thanh toán không khớp với giá trị đơn hàng");
+        }
+
+        // Chỉ khi chữ ký HỢP LỆ và đúng phương thức mà cổng thanh toán báo thất bại -> mới hủy đơn & nhả ghế
+        if (!callbackResult.success()) {
+            if (pendingBookings.remove(bookingId, context)) {
                 markBookingStatusQuietly(bookingId, BookingStatus.FAILED, callbackResult.message());
                 ticketManager.releaseSeats(context.showtimeId(), context.seatIds(), context.clientId());
             }
@@ -188,11 +298,16 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         BookingResultResponse result = completeBookingInternal(
                 bookingId,
                 callbackResult.transactionCode(),
-                rawPayload
+                rawPayload,
+                true
         );
-        if (context != null) {
-            pushBookingCompletedToClient(context.clientId(), result);
-        }
+        pushBookingCompletedToClient(context.clientId(), result);
+    }
+
+    public BookingResultResponse completeBookingInternal(String bookingId,
+                                                         String transactionCode,
+                                                         String rawResponse) throws CinemaException {
+        return completeBookingInternal(bookingId, transactionCode, rawResponse, false);
     }
 
     /**
@@ -200,18 +315,25 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
      */
     public BookingResultResponse completeBookingInternal(String bookingId,
                                                          String transactionCode,
-                                                         String rawResponse) throws CinemaException {
-        PendingBookingContext context = pendingBookings.get(bookingId);
+                                                         String rawResponse,
+                                                         boolean fromExternalPayment) throws CinemaException {
+        PendingBookingContext context = findOrLoadPendingContext(bookingId);
         if (context == null) {
-            BookingResultResponse completed = completedBookings.get(bookingId);
+            CompletedBookingCacheEntry completed = completedBookings.get(bookingId);
             if (completed != null) {
-                return completed;
+                return completed.response();
             }
             throw new SeatHoldExpiredException("Đơn đặt vé đã hết hạn giữ ghế hoặc đã bị hủy: " + bookingId);
         }
 
         BookingRepository.BookingConfirmationResult result;
         synchronized (ticketManager.getShowtimeLock(context.showtimeId())) {
+            // C-05: Kiểm tra lại cache BÊN TRONG synchronized để tránh 2 callback đồng thời báo lỗi giả
+            CompletedBookingCacheEntry alreadyDone = completedBookings.get(bookingId);
+            if (alreadyDone != null) {
+                return alreadyDone.response();
+            }
+
             try {
                 result = bookingRepository.confirmBookingPaid(
                         bookingId,
@@ -224,24 +346,35 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
                 );
             } catch (SeatHoldExpiredException ex) {
                 pendingBookings.remove(bookingId);
+                if (fromExternalPayment) {
+                    // C-04: Khách đã trả tiền nhưng ghế hết hạn -> ghi nhận PAID_EXPIRED để hoàn tiền
+                    markBookingPaidExpiredQuietly(bookingId, transactionCode, rawResponse);
+                    throw new SeatHoldExpiredException(
+                            "Thanh toán đã được ghi nhận nhưng ghế hết hạn giữ (PAID_EXPIRED). Vui lòng liên hệ hoàn tiền.",
+                            ex.getAffectedSeatIds()
+                    );
+                }
                 markBookingStatusQuietly(bookingId, BookingStatus.EXPIRED, ex.getMessage());
                 throw ex;
             } catch (SQLException e) {
                 throw new CinemaException(ErrorCode.SERVER_ERROR, "Lỗi CSDL khi chốt vé", e);
             }
+
+            pendingBookings.remove(bookingId);
+            BookingResultResponse response = new BookingResultResponse(
+                    bookingId,
+                    BookingStatus.PAID,
+                    result.tickets(),
+                    result.totalAmount(),
+                    "Đặt vé và xuất mã QR thành công!"
+            );
+            completedBookings.put(bookingId,
+                    new CompletedBookingCacheEntry(response, context.userId(), context.clientId()));
+
+            // Phát sóng và gửi Email/SMS ngoài logic DB transaction (nhả lock sau block này)
         }
 
-        pendingBookings.remove(bookingId);
-        BookingResultResponse response = new BookingResultResponse(
-                bookingId,
-                BookingStatus.PAID,
-                result.tickets(),
-                result.totalAmount(),
-                "Đặt vé và xuất mã QR thành công!"
-        );
-        completedBookings.put(bookingId, response);
-
-        // Broadcast và gửi Email/SMS ngoài khối synchronized
+        BookingResultResponse response = completedBookings.get(bookingId).response();
         sessionRegistry.broadcastSeatUpdate(context.showtimeId(), result.bookedSeats());
         if (notificationDispatcher != null) {
             notificationDispatcher.dispatchBookingConfirmation(context.customer(), response);
@@ -249,20 +382,27 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         return response;
     }
 
-    @Override
     public BookingResultResponse checkPaymentStatus(String bookingId, String clientId) throws CinemaException {
+        return checkPaymentStatus(bookingId, clientId, null);
+    }
+
+    @Override
+    public BookingResultResponse checkPaymentStatus(String bookingId, String clientId, String userId)
+            throws CinemaException {
         if (bookingId == null || bookingId.isBlank()) {
             throw new InvalidBookingException("Mã đơn đặt vé không được để trống");
         }
-        BookingResultResponse completed = completedBookings.get(bookingId);
-        if (completed != null) {
-            return completed;
+
+        // C-02: Kiểm tra quyền sở hữu ở tất cả các nhánh
+        CompletedBookingCacheEntry cached = completedBookings.get(bookingId);
+        if (cached != null) {
+            ensureBookingOwner(cached.userId(), cached.clientId(), userId, clientId);
+            return cached.response();
         }
+
         PendingBookingContext pending = pendingBookings.get(bookingId);
         if (pending != null) {
-            if (!pending.clientId().equals(clientId)) {
-                throw new InvalidBookingException(ErrorCode.UNAUTHORIZED, "Không có quyền xem đơn đặt vé này");
-            }
+            ensureBookingOwner(pending.userId(), pending.clientId(), userId, clientId);
             return new BookingResultResponse(
                     bookingId,
                     BookingStatus.PENDING_PAYMENT,
@@ -273,6 +413,20 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         }
 
         try {
+            BookingRepository.PersistedBookingRecord snapshot = bookingRepository.findBookingSnapshot(bookingId);
+            if (snapshot != null) {
+                ensureBookingOwner(snapshot.userId(), snapshot.heldByClientId(), userId, clientId);
+                if (snapshot.status() == BookingStatus.PAID) {
+                    var tickets = bookingRepository.findTicketsByBookingId(bookingId);
+                    return new BookingResultResponse(
+                            bookingId, BookingStatus.PAID, tickets, snapshot.totalAmount(), "Đã thanh toán");
+                }
+                return new BookingResultResponse(
+                        bookingId, snapshot.status(), List.of(), snapshot.totalAmount(),
+                        "Trạng thái đơn: " + snapshot.status());
+            }
+
+            // Fallback cho trường hợp test in-memory chưa override findBookingSnapshot
             var tickets = bookingRepository.findTicketsByBookingId(bookingId);
             if (!tickets.isEmpty()) {
                 BigDecimal total = tickets.stream()
@@ -292,7 +446,7 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         if (bookingId == null || bookingId.isBlank()) {
             throw new InvalidBookingException("Mã đơn đặt vé không được để trống");
         }
-        PendingBookingContext pending = pendingBookings.get(bookingId);
+        PendingBookingContext pending = findOrLoadPendingContext(bookingId);
         if (pending == null) {
             return false;
         }
@@ -333,11 +487,75 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         sessionRegistry.sendToClient(clientId, Message.push(MessageType.BOOKING_COMPLETED, result));
     }
 
+    private PendingBookingContext findOrLoadPendingContext(String bookingId) {
+        PendingBookingContext inMem = pendingBookings.get(bookingId);
+        if (inMem != null) {
+            return inMem;
+        }
+        BookingRepository.PersistedBookingRecord persisted = loadPersistedBookingQuietly(bookingId);
+        if (persisted == null || persisted.status() != BookingStatus.PENDING_PAYMENT
+                || persisted.seatIds().isEmpty() || persisted.heldByClientId() == null) {
+            return null;
+        }
+        PendingBookingContext restored = new PendingBookingContext(
+                persisted.bookingId(),
+                persisted.userId(),
+                persisted.showtimeId(),
+                persisted.seatIds(),
+                persisted.heldByClientId(),
+                persisted.customer(),
+                persisted.paymentMethod(),
+                persisted.totalAmount(),
+                null
+        );
+        pendingBookings.putIfAbsent(bookingId, restored);
+        return pendingBookings.get(bookingId);
+    }
+
+    private BookingRepository.PersistedBookingRecord loadPersistedBookingQuietly(String bookingId) {
+        try {
+            return bookingRepository.findBookingSnapshot(bookingId);
+        } catch (SQLException e) {
+            log.error("Lỗi tải thông tin đơn {} từ DB: {}", bookingId, e.getMessage());
+            return null;
+        }
+    }
+
+    private void handleExpiredPaidExternal(String bookingId,
+                                          BigDecimal expectedAmount,
+                                          PaymentGateway.PaymentCallbackResult callbackResult,
+                                          String rawPayload) throws CinemaException {
+        if (callbackResult.paidAmount() != null && callbackResult.paidAmount().compareTo(expectedAmount) != 0) {
+            throw new CinemaException(ErrorCode.PAYMENT_FAILED, "Số tiền thanh toán không khớp với giá trị đơn hàng");
+        }
+        markBookingPaidExpiredQuietly(bookingId, callbackResult.transactionCode(), rawPayload);
+        throw new SeatHoldExpiredException(
+                "Đơn đã hết hạn giữ ghế trước khi nhận được thanh toán (PAID_EXPIRED). Vui lòng liên hệ hoàn tiền.");
+    }
+
+    private void ensureBookingOwner(String ownerUserId, String ownerClientId,
+                                    String callerUserId, String callerClientId) throws InvalidBookingException {
+        boolean matchesUser = ownerUserId != null && callerUserId != null && ownerUserId.equals(callerUserId);
+        boolean matchesClient = ownerClientId != null && callerClientId != null && ownerClientId.equals(callerClientId);
+        if (!matchesUser && !matchesClient) {
+            throw new InvalidBookingException(ErrorCode.UNAUTHORIZED, "Bạn không có quyền xem đơn đặt vé này");
+        }
+    }
+
+    private void markBookingPaidExpiredQuietly(String bookingId, String transactionCode, String rawPayload) {
+        try {
+            bookingRepository.markBookingPaidExpired(bookingId, transactionCode, rawPayload, Instant.now());
+            log.warn("CẢNH BÁO C-04: Đơn {} đã chuyển sang PAID_EXPIRED (cần hoàn tiền cho khách).", bookingId);
+        } catch (SQLException e) {
+            log.error("Lỗi ghi PAID_EXPIRED cho đơn {}: {}", bookingId, e.getMessage());
+        }
+    }
+
     private void markBookingStatusQuietly(String bookingId, BookingStatus status, String reason) {
         try {
             bookingRepository.updateBookingFailedOrCancelled(bookingId, status, reason);
         } catch (SQLException e) {
-            System.err.println("[BookingService] Lỗi cập nhật trạng thái đơn " + bookingId + ": " + e.getMessage());
+            log.error("Lỗi cập nhật trạng thái đơn {}: {}", bookingId, e.getMessage());
         }
     }
 

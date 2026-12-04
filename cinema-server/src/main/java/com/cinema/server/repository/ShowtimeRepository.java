@@ -73,6 +73,23 @@ public class ShowtimeRepository {
         return Optional.empty();
     }
 
+    /**
+     * Kiểm tra suất chiếu có tồn tại trước khi tạo khóa showtimeLock (TB-01).
+     */
+    public boolean existsById(String showtimeId) throws SQLException {
+        if (db == null) {
+            return true;
+        }
+        String sql = "SELECT 1 FROM dbo.Showtimes WHERE ShowtimeId = ?";
+        try (Connection conn = db.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, showtimeId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
     private Showtime mapRow(ResultSet rs) throws SQLException {
         Timestamp startTs = rs.getTimestamp("StartTime");
         return new Showtime(

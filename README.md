@@ -14,36 +14,36 @@ Chứa toàn bộ hợp đồng giao tiếp và thực thể dữ liệu dùng c
   * `MessageType`: `REGISTER`, `LOGIN`, `LOGOUT`, `GET_MOVIES`, `GET_SHOWTIMES`, `GET_SEATS`, `HOLD_SEATS`, `RELEASE_SEATS`, `INIT_PAYMENT`, `CONFIRM_PAYMENT`, `CHECK_PAYMENT_STATUS`, `CANCEL_BOOKING`, `WELCOME`, `SEAT_UPDATED`, `BOOKING_COMPLETED`, `PING`, `PONG`, `DISCONNECT`.
   * `SeatStatus`: `AVAILABLE`, `HOLDING`, `BOOKED`.
   * `SeatType`: `STANDARD` (x1.0), `VIP` (x1.25), `COUPLE` (x2.0).
-  * `BookingStatus`: `PENDING_PAYMENT`, `PAID`, `CANCELLED`, `EXPIRED`, `FAILED`.
+  * `BookingStatus`: `PENDING_PAYMENT`, `PAID`, `PAID_EXPIRED`, `CANCELLED`, `EXPIRED`, `FAILED`.
   * `PaymentMethod`: `VNPAY`, `MOMO`, `MOCK`.
   * `ErrorCode`: mã lỗi chuẩn hóa (`TICKET_SOLD_OUT`, `SEAT_HOLD_EXPIRED`, `AUTH_FAILED`, `EMAIL_ALREADY_EXISTS`, `UNAUTHORIZED`, `NETWORK_TIMEOUT`, ...).
 * **`exception/`**: `CinemaException` (gốc), `TicketSoldOutException`, `SeatHoldExpiredException`, `AuthException`, `InvalidBookingException`, `NetworkTimeoutException`.
-* **`model/`**: `User`, `Movie`, `CinemaRoom`, `Showtime`, `Seat` (có copy constructor tạo snapshot an toàn), `Ticket`.
-* **`protocol/` & `protocol/dto/`**: `Message` + các DTO `WelcomeEvent`, `LoginRequest`, `RegisterRequest`, `AuthResponse`, `HoldSeatRequest`, `HoldSeatResponse`, `ReleaseSeatRequest`, `ConfirmBookingRequest`, `PaymentInitResponse`, `BookingResultResponse`, `SeatUpdateEvent`, `ServerStatsSnapshot`.
+* **`model/`**: `User` (có `normalizeEmail`), `Movie`, `CinemaRoom`, `Showtime`, `Seat` (có copy constructor tạo snapshot an toàn), `Ticket`.
+* **`protocol/` & `protocol/dto/`**: `Message`, `SerializationFilter` (`ObjectInputFilter` whitelist chống Deserialization gadget chain) + các DTO `WelcomeEvent`, `LoginRequest`, `RegisterRequest`, `AuthResponse`, `HoldSeatRequest`, `HoldSeatResponse`, `ReleaseSeatRequest`, `ConfirmBookingRequest`, `PaymentInitResponse`, `BookingResultResponse`, `SeatUpdateEvent`, `ServerStatsSnapshot`.
 * **Test**: `MessageSerializationTest`.
 
 ### 1.2. Module `cinema-server` (`com.cinema.server`)
 * **Khởi chạy & Cấu hình (`config/`, `resources/`)**:
-  * `ServerApplication`: điểm vào `main`, lắp ráp toàn bộ hệ thống và shutdown hook.
-  * `AppConfig`: nạp `application.properties` kết hợp `.env` qua `dotenv-java` (tự tìm ở thư mục gốc hoặc `cinema-server/.env`).
+  * `ServerApplication`: điểm vào `main`, lắp ráp toàn bộ hệ thống và shutdown hook, dùng SLF4J logging.
+  * `AppConfig`: nạp `application.properties` kết hợp `.env` qua `dotenv-java` (tự tìm ở thư mục gốc hoặc `cinema-server/.env`), cấu hình `payment.mode`, `seat.max.per.hold`, `security.require.auth.for.booking`, `MOMO_RETURN_URL` / `MOMO_IPN_URL`, mặc định `db.trustServerCertificate=false` trong code.
   * `DatabaseManager`: quản lý HikariCP Connection Pool tới SQL Server và chuẩn hóa thời gian UTC (`DATETIME2`).
-  * Script DB: `cinema_booking_db.sql` (khởi tạo `CinemaBookingDB` gồm 8 bảng + dữ liệu mẫu tự sinh 128 ghế) và `migration_user_auth.sql`.
+  * Script DB: `cinema_booking_db.sql` (khởi tạo `CinemaBookingDB` gồm 8 bảng + dữ liệu mẫu tự sinh 128 ghế), `migration_user_auth.sql` và `migration_bookings_high_fixes.sql`.
 * **Tầng Truy vấn SQL Server (`repository/`)**:
-  * `UserRepository`, `MovieRepository`, `ShowtimeRepository`, `SeatRepository` (cập nhật giữ ghế *All-or-Nothing* trong Transaction, sắp xếp mã ghế chống deadlock DB), `BookingRepository` (lưu đơn, xuất vé + QR content, thống kê doanh thu).
+  * `UserRepository`, `MovieRepository`, `ShowtimeRepository` (có `existsById`), `SeatRepository` (cập nhật giữ ghế *All-or-Nothing* trong Transaction, sắp xếp mã ghế chống deadlock DB, đếm ghế đang giữ, gia hạn giữ ghế, thu hồi theo từng suất chiếu), `BookingRepository` (lưu đơn `SeatIds` + `HeldByClientId` để khôi phục khi restart, xuất vé + QR content, `PAID_EXPIRED`, thống kê doanh thu).
 * **Lõi Mạng & Đồng bộ (`network/`, `service/`)**:
-  * `SocketServer`: mở `ServerSocket` (port `8888`) và đẩy mỗi kết nối vào `CachedThreadPool`.
-  * `ClientHandler`: luồng phục vụ riêng từng Client (`ObjectOutputStream` trước `ObjectInputStream`, gọi `oos.reset()` mỗi lần gửi, tự nhả ghế khi mất kết nối).
+  * `SocketServer`: mở `ServerSocket` (port `8888`), giới hạn kết nối theo `FixedThreadPool` + `Semaphore`, đặt `setSoTimeout` đọc socket.
+  * `ClientHandler`: luồng phục vụ riêng từng Client (`ObjectOutputStream` trước `ObjectInputStream`, `ObjectInputFilter`, hàng đợi `BlockingQueue` + `writerThread` riêng chống slow client, tự nhả ghế khi mất kết nối/timeout, ẩn chi tiết lỗi nội bộ).
   * `ClientSessionRegistry`: quản lý phiên online, suất chiếu đang xem và broadcast Server Push (`SEAT_UPDATED`, `BOOKING_COMPLETED`).
-  * `TicketManager`: khóa `synchronized` riêng theo từng `showtimeId` để ngăn Race Condition, sau đó mới broadcast ngoài khóa.
-  * `SeatHoldExpirationTask`: luồng định kỳ (mỗi 5s) thu hồi ghế `HOLDING` quá hạn TTL (mặc định 300s).
-  * `PasswordHasher` & `AuthService`: băm/kiểm tra mật khẩu chuẩn `PBKDF2WithHmacSHA256` + salt ngẫu nhiên.
-  * `BookingService`: điều phối giữ ghế → tạo đơn `PENDING_PAYMENT` → chốt vé `BOOKED` dưới khóa `showtimeLock` → phát sóng cập nhật → kích hoạt thông báo bất đồng bộ.
+  * `TicketManager`: kiểm tra tồn tại suất chiếu & giới hạn số ghế giữ tối đa (`maxSeatsPerHold`), khóa `synchronized` riêng theo từng `showtimeId`, sau đó mới broadcast ngoài khóa.
+  * `SeatHoldExpirationTask`: luồng định kỳ (mỗi 5s) thu hồi ghế `HOLDING` quá hạn TTL theo từng suất chiếu độc lập.
+  * `PasswordHasher` & `AuthService`: băm/kiểm tra mật khẩu chuẩn `PBKDF2WithHmacSHA256`, rate-limit đăng nhập sai theo email & IP, chặn đăng ký đè email cũ.
+  * `BookingService`: kiểm tra `payment.mode`, đối chiếu phương thức & số tiền callback, xử lý callback idempotent trong `synchronized(showtimeLock)`, ghi `PAID_EXPIRED` nếu thanh toán trễ sau hết hạn, khôi phục đơn từ DB khi restart, giới hạn LRU cache 500 đơn, kích hoạt thông báo bất đồng bộ.
   * `NotificationDispatcher`: chạy thread pool riêng (4 worker) để gửi Email & SMS không làm nghẽn luồng Socket.
 * **Tích hợp ngoài (`integration/`)**:
-  * `payment/`: `PaymentGateway`, `MockPaymentGateway`, `VnPayGateway` (HMAC-SHA512 + `querydr` qua `HttpClient`), `MoMoGateway` (HMAC-SHA256 + REST POST), `PaymentCallbackServer` (`HttpServer` nhúng cổng `8080`).
+  * `payment/`: `PaymentGateway`, `MockPaymentGateway`, `VnPayGateway` (HMAC-SHA512 constant-time `MessageDigest.isEqual` + `querydr` qua `HttpClient`), `MoMoGateway` (HMAC-SHA256 constant-time + REST POST), `PaymentCallbackServer` (`HttpServer` nhúng cổng `8080`, có `/api/payment/vnpay-ipn`, escape HTML chống XSS & security headers).
   * `mail/`: `QrCodeGenerator` (ZXing PNG), `EmailService` (Jakarta Mail SMTP TLS gửi hóa đơn HTML kèm ảnh QR inline).
   * `sms/`: `SmsService`, `TwilioSmsService` (Twilio REST API qua `HttpClient`, tự fallback ghi log nếu chưa cấu hình).
-* **Tests**: `AppConfigTest`, `ConcurrencyBookingLoadTest` (100 luồng TCP đồng thời tranh 1 ghế, đặt chéo, ngắt kết nối, hết hạn TTL), `CoreAuthAndBookingFlowTest`, `PaymentAndNotificationIntegrationTest`.
+* **Tests**: `AppConfigTest`, `ConcurrencyBookingLoadTest` (100 luồng TCP đồng thời tranh 1 ghế, đặt chéo, ngắt kết nối, hết hạn TTL), `CoreAuthAndBookingFlowTest`, `PaymentAndNotificationIntegrationTest`, `CriticalSecurityFixesTest` (NT-01..04), `HighSeverityFixesTest` (C-01..07), `MediumSeverityFixesTest` (TB-01..06), `LowSeverityFixesTest` (T-01..04).
 
 ### 1.3. Module `cinema-client` (`com.cinema.client`)
 * **`network/`**:
@@ -198,12 +198,13 @@ sequenceDiagram
 
 ## 3. Cơ chế Luồng hoạt động Chi tiết
 
-1. **Khởi tạo Kết nối & Chống Deadlock Stream:**
-   * Cả `ClientHandler` (Server) và `ServerConnection` (Client) đều tạo `ObjectOutputStream` và gọi `flush()` **trước** khi tạo `ObjectInputStream`.
-   * Mọi lệnh gửi `Message` đều gọi `oos.reset()` trước `oos.writeObject(...)` để xóa cache tham chiếu của `ObjectOutputStream`, đảm bảo dữ liệu trạng thái `Seat` mới nhất luôn được truyền xuống Client.
+1. **Khởi tạo Kết nối, Bảo mật Stream & Heartbeat:**
+   * Cả `ClientHandler` (Server) và `ServerConnection` (Client) đều tạo `ObjectOutputStream` và gọi `flush()` **trước** khi tạo `ObjectInputStream`, sau đó gắn `ObjectInputFilter` (`SerializationFilter`) để chặn Deserialization gadget chain.
+   * Mọi lệnh gửi `Message` đều đi qua hàng đợi riêng từng Client + `writerThread` (non-blocking khi broadcast) và gọi `oos.reset()` trước `oos.writeObject(...)`.
+   * Phía Server đặt `setSoTimeout` đọc socket (60s) và giới hạn số kết nối theo `server.thread.pool.size`; phía Client gửi heartbeat `PING` mỗi 20s để giữ kết nối sống.
    * Ngay khi kết nối xong, Server đẩy gói `WELCOME` chứa `clientId` (`CLI-XXXXXXXX`), giúp Client dùng `BookingController.isMyHeldSeat(seat)` phân biệt ghế do chính mình giữ với ghế của người khác.
 2. **Xử lý Đa luồng & Ghép Request–Response bất đồng bộ:**
-   * Phía Server, mỗi Client có một `ClientHandler` chạy trên `CachedThreadPool`.
+   * Phía Server, mỗi Client có `ClientHandler` (trong `FixedThreadPool` giới hạn bởi `Semaphore`) + `writerThread` riêng.
    * Phía Client, `ServerListenerThread` đọc liên tục luồng dữ liệu từ Server: gói Push (`WELCOME`, `SEAT_UPDATED`, `BOOKING_COMPLETED`) được chuyển tới `ClientEventListener`, còn gói Response có `requestId` được khớp với `CompletableFuture` trong `RequestCallbackRegistry`.
 3. **Khắc phục Tranh chấp (Race Condition) khi Đặt vé 2 bước:**
    * **Bước 1 (`HOLD_SEATS`):** `TicketManager` khóa `synchronized` riêng theo từng `showtimeId` (suất chiếu khác nhau không chặn nhau). `SeatRepository` sắp xếp `seatIds` trước khi cập nhật trong SQL Transaction theo nguyên tắc *All-or-Nothing* (`WHERE Status = 'AVAILABLE'`). Nếu 1 ghế bị người khác nhanh tay hơn, toàn bộ giao dịch rollback và ném `TicketSoldOutException`.

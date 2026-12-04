@@ -28,10 +28,26 @@ import java.util.UUID;
  */
 public class BookingRepository {
 
-    public record PendingBookingRecord(String bookingId, BigDecimal totalAmount, Instant holdExpiresAt) {
+    public record PendingBookingRecord(String bookingId, String userId, BigDecimal totalAmount, Instant holdExpiresAt) {
+        public PendingBookingRecord(String bookingId, BigDecimal totalAmount, Instant holdExpiresAt) {
+            this(bookingId, null, totalAmount, holdExpiresAt);
+        }
     }
 
     public record BookingConfirmationResult(List<Ticket> tickets, List<Seat> bookedSeats, BigDecimal totalAmount) {
+    }
+
+    public record PersistedBookingRecord(
+            String bookingId,
+            String userId,
+            String showtimeId,
+            List<String> seatIds,
+            String heldByClientId,
+            PaymentMethod paymentMethod,
+            BookingStatus status,
+            BigDecimal totalAmount,
+            User customer
+    ) {
     }
 
     private final DatabaseManager db;
@@ -49,6 +65,17 @@ public class BookingRepository {
                                                      String clientId, User customer,
                                                      PaymentMethod paymentMethod, Instant now)
             throws SQLException, SeatHoldExpiredException {
+        return createPendingBooking(showtimeId, seatIds, clientId, customer, paymentMethod, now, null);
+    }
+
+    public PendingBookingRecord createPendingBooking(String showtimeId, List<String> seatIds,
+                                                     String clientId, User customer,
+                                                     PaymentMethod paymentMethod,
+                                                     Instant now, Instant extendedHoldExpiresAt)
+            throws SQLException, SeatHoldExpiredException {
+        if (db == null) {
+            return createPendingBooking(showtimeId, seatIds, clientId, customer, paymentMethod, now);
+        }
         List<String> sortedSeatIds = seatIds.stream().distinct().sorted().toList();
 
         try (Connection conn = db.getConnection()) {
@@ -86,21 +113,31 @@ public class BookingRepository {
                     );
                 }
 
+                // Đồng bộ gia hạn giữ ghế với thời gian thanh toán nếu có
+                Instant effectiveExpiry = earliestExpiry;
+                if (extendedHoldExpiresAt != null && extendedHoldExpiresAt.isAfter(now)) {
+                    seatRepository.extendSeatHold(conn, showtimeId, sortedSeatIds, clientId, extendedHoldExpiresAt);
+                    effectiveExpiry = extendedHoldExpiresAt;
+                }
+
                 String userId = upsertUser(conn, customer);
                 String bookingId = "BK-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+                String joinedSeats = String.join(",", sortedSeatIds);
 
                 String insertBookingSql = """
-                        INSERT INTO dbo.Bookings (BookingId, UserId, ShowtimeId, TotalAmount, PaymentMethod, Status, CreatedAt)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO dbo.Bookings (BookingId, UserId, ShowtimeId, SeatIds, HeldByClientId, TotalAmount, PaymentMethod, Status, CreatedAt)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """;
                 try (PreparedStatement ps = conn.prepareStatement(insertBookingSql)) {
                     ps.setString(1, bookingId);
                     ps.setString(2, userId);
                     ps.setString(3, showtimeId);
-                    ps.setBigDecimal(4, totalAmount);
-                    ps.setString(5, paymentMethod.name());
-                    ps.setString(6, BookingStatus.PENDING_PAYMENT.name());
-                    DatabaseManager.setUtcInstant(ps, 7, now);
+                    ps.setString(4, joinedSeats);
+                    ps.setString(5, clientId);
+                    ps.setBigDecimal(6, totalAmount);
+                    ps.setString(7, paymentMethod.name());
+                    ps.setString(8, BookingStatus.PENDING_PAYMENT.name());
+                    DatabaseManager.setUtcInstant(ps, 9, now);
                     ps.executeUpdate();
                 }
 
@@ -117,7 +154,7 @@ public class BookingRepository {
                 }
 
                 conn.commit();
-                return new PendingBookingRecord(bookingId, totalAmount, earliestExpiry);
+                return new PendingBookingRecord(bookingId, userId, totalAmount, effectiveExpiry);
             } catch (SQLException | SeatHoldExpiredException ex) {
                 DatabaseManager.rollbackQuietly(conn);
                 throw ex;
@@ -181,6 +218,94 @@ public class BookingRepository {
                 conn.setAutoCommit(previousAutoCommit);
             }
         }
+    }
+
+    /**
+     * Ghi nhận thanh toán đã trừ tiền thành công nhưng ghế giữ đã hết hạn (C-04) để xử lý hoàn tiền.
+     */
+    public void markBookingPaidExpired(String bookingId, String transactionCode, String rawResponse, Instant now)
+            throws SQLException {
+        String updateBookingSql = """
+                UPDATE dbo.Bookings
+                SET Status = 'PAID_EXPIRED', PaidAt = ?
+                WHERE BookingId = ? AND Status IN ('PENDING_PAYMENT', 'EXPIRED')
+                """;
+        String updatePaymentSql = """
+                UPDATE dbo.Payments
+                SET Status = 'SUCCESS', TransactionCode = ?, RawResponse = ?
+                WHERE BookingId = ?
+                """;
+        try (Connection conn = db.getConnection()) {
+            boolean previousAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement ps = conn.prepareStatement(updateBookingSql)) {
+                    DatabaseManager.setUtcInstant(ps, 1, now);
+                    ps.setString(2, bookingId);
+                    ps.executeUpdate();
+                }
+                try (PreparedStatement ps = conn.prepareStatement(updatePaymentSql)) {
+                    ps.setString(1, transactionCode);
+                    ps.setString(2, rawResponse);
+                    ps.setString(3, bookingId);
+                    ps.executeUpdate();
+                }
+                conn.commit();
+            } catch (SQLException ex) {
+                DatabaseManager.rollbackQuietly(conn);
+                throw ex;
+            } finally {
+                conn.setAutoCommit(previousAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * Tải thông tin đơn hàng từ SQL Server (dùng cho khôi phục sau restart C-07 và kiểm tra chủ sở hữu C-02).
+     */
+    public PersistedBookingRecord findBookingSnapshot(String bookingId) throws SQLException {
+        if (db == null) {
+            return null;
+        }
+        String sql = """
+                SELECT b.BookingId, b.UserId, b.ShowtimeId, b.SeatIds, b.HeldByClientId,
+                       b.PaymentMethod, b.Status, b.TotalAmount,
+                       u.FullName, u.Email, u.Phone, u.Role
+                FROM dbo.Bookings b
+                JOIN dbo.Users u ON b.UserId = u.UserId
+                WHERE b.BookingId = ?
+                """;
+        try (Connection conn = db.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, bookingId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String rawSeats = rs.getString("SeatIds");
+                    List<String> seatList = (rawSeats == null || rawSeats.isBlank())
+                            ? List.of()
+                            : List.of(rawSeats.split(","));
+                    User customer = new User(
+                            rs.getString("UserId"),
+                            rs.getString("FullName"),
+                            rs.getString("Email"),
+                            rs.getString("Phone"),
+                            rs.getString("Role")
+                    );
+                    return new PersistedBookingRecord(
+                            rs.getString("BookingId"),
+                            rs.getString("UserId"),
+                            rs.getString("ShowtimeId"),
+                            seatList,
+                            rs.getString("HeldByClientId"),
+                            PaymentMethod.valueOf(rs.getString("PaymentMethod")),
+                            BookingStatus.valueOf(rs.getString("Status")),
+                            rs.getBigDecimal("TotalAmount"),
+                            customer
+                    );
+                }
+            }
+        }
+        return null;
     }
 
     public void updateBookingFailedOrCancelled(String bookingId, BookingStatus status, String rawResponse) throws SQLException {
@@ -271,18 +396,35 @@ public class BookingRepository {
     }
 
     private String upsertUser(Connection conn, User customer) throws SQLException {
-        String findSql = "SELECT UserId FROM dbo.Users WHERE Email = ?";
+        if (customer.getId() != null && !customer.getId().isBlank()) {
+            String byIdSql = "SELECT UserId FROM dbo.Users WHERE UserId = ?";
+            try (PreparedStatement ps = conn.prepareStatement(byIdSql)) {
+                ps.setString(1, customer.getId().trim());
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return rs.getString("UserId");
+                    }
+                }
+            }
+        }
+
+        String normalizedEmail = User.normalizeEmail(customer.getEmail());
+        String findSql = "SELECT UserId, PasswordHash FROM dbo.Users WHERE LOWER(Email) = ?";
         try (PreparedStatement ps = conn.prepareStatement(findSql)) {
-            ps.setString(1, customer.getEmail().trim());
+            ps.setString(1, normalizedEmail);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     String existingId = rs.getString("UserId");
-                    String updateSql = "UPDATE dbo.Users SET FullName = ?, Phone = ? WHERE UserId = ?";
-                    try (PreparedStatement updatePs = conn.prepareStatement(updateSql)) {
-                        updatePs.setString(1, customer.getFullName().trim());
-                        updatePs.setString(2, customer.getPhone().trim());
-                        updatePs.setString(3, existingId);
-                        updatePs.executeUpdate();
+                    String passwordHash = rs.getString("PasswordHash");
+                    // C-01: Tuyệt đối không ghi đè thông tin của tài khoản đã đăng ký mật khẩu
+                    if (passwordHash == null || passwordHash.isBlank()) {
+                        String updateSql = "UPDATE dbo.Users SET FullName = ?, Phone = ? WHERE UserId = ?";
+                        try (PreparedStatement updatePs = conn.prepareStatement(updateSql)) {
+                            updatePs.setString(1, customer.getFullName().trim());
+                            updatePs.setString(2, customer.getPhone().trim());
+                            updatePs.setString(3, existingId);
+                            updatePs.executeUpdate();
+                        }
                     }
                     return existingId;
                 }
@@ -294,7 +436,7 @@ public class BookingRepository {
         try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
             ps.setString(1, newUserId);
             ps.setString(2, customer.getFullName().trim());
-            ps.setString(3, customer.getEmail().trim());
+            ps.setString(3, normalizedEmail);
             ps.setString(4, customer.getPhone().trim());
             ps.executeUpdate();
         }

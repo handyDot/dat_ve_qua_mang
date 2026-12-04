@@ -11,6 +11,8 @@ import com.cinema.shared.model.Movie;
 import com.cinema.shared.model.Seat;
 import com.cinema.shared.model.Showtime;
 import com.cinema.shared.protocol.dto.HoldSeatResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
 import java.sql.SQLException;
@@ -27,6 +29,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class TicketManager {
 
+    private static final Logger log = LoggerFactory.getLogger(TicketManager.class);
+
     public interface SeatLifecycleListener {
         void onSeatsReleased(String showtimeId, List<Seat> releasedSeats, boolean expired);
     }
@@ -36,6 +40,7 @@ public class TicketManager {
     private final SeatRepository seatRepository;
     private final ClientSessionRegistry sessionRegistry;
     private final int holdDurationSeconds;
+    private final int maxSeatsPerHold;
     private volatile SeatLifecycleListener lifecycleListener;
 
     /**
@@ -53,11 +58,21 @@ public class TicketManager {
                          SeatRepository seatRepository,
                          ClientSessionRegistry sessionRegistry,
                          int holdDurationSeconds) {
+        this(movieRepository, showtimeRepository, seatRepository, sessionRegistry, holdDurationSeconds, 8);
+    }
+
+    public TicketManager(MovieRepository movieRepository,
+                         ShowtimeRepository showtimeRepository,
+                         SeatRepository seatRepository,
+                         ClientSessionRegistry sessionRegistry,
+                         int holdDurationSeconds,
+                         int maxSeatsPerHold) {
         this.movieRepository = movieRepository;
         this.showtimeRepository = showtimeRepository;
         this.seatRepository = seatRepository;
         this.sessionRegistry = sessionRegistry;
         this.holdDurationSeconds = Math.max(1, holdDurationSeconds);
+        this.maxSeatsPerHold = Math.max(1, maxSeatsPerHold);
     }
 
     public int getHoldDurationSeconds() {
@@ -96,11 +111,14 @@ public class TicketManager {
             throw new InvalidBookingException("Mã suất chiếu không được để trống");
         }
         try {
+            ensureShowtimeExists(showtimeId);
             synchronized (getShowtimeLock(showtimeId)) {
                 return seatRepository.findByShowtimeId(showtimeId).stream()
                         .map(Seat::new)
                         .toList();
             }
+        } catch (CinemaException e) {
+            throw e;
         } catch (SQLException e) {
             throw new CinemaException(ErrorCode.SERVER_ERROR, "Không thể tải sơ đồ ghế", e);
         }
@@ -113,12 +131,28 @@ public class TicketManager {
             throws CinemaException {
         validateSeatRequest(showtimeId, seatIds, clientId);
 
+        List<String> distinctSeats = seatIds.stream().distinct().toList();
+        if (distinctSeats.size() > maxSeatsPerHold) {
+            throw new InvalidBookingException("Chỉ được giữ tối đa " + maxSeatsPerHold + " ghế mỗi lần");
+        }
+
+        try {
+            ensureShowtimeExists(showtimeId);
+        } catch (SQLException e) {
+            throw new CinemaException(ErrorCode.SERVER_ERROR, "Lỗi CSDL khi kiểm tra suất chiếu", e);
+        }
+
         Instant expiresAt = Instant.now().plusSeconds(holdDurationSeconds);
         List<Seat> heldSeats;
 
         synchronized (getShowtimeLock(showtimeId)) {
             try {
-                heldSeats = seatRepository.holdSeatsAtomically(showtimeId, seatIds, clientId, expiresAt);
+                int alreadyHeld = seatRepository.countActiveHoldsByClient(showtimeId, clientId);
+                if (alreadyHeld + distinctSeats.size() > maxSeatsPerHold) {
+                    throw new InvalidBookingException(
+                            "Bạn chỉ được giữ tối đa " + maxSeatsPerHold + " ghế cho mỗi suất chiếu");
+                }
+                heldSeats = seatRepository.holdSeatsAtomically(showtimeId, distinctSeats, clientId, expiresAt);
             } catch (SQLException e) {
                 throw new CinemaException(ErrorCode.SERVER_ERROR, "Lỗi CSDL khi giữ ghế", e);
             }
@@ -145,6 +179,11 @@ public class TicketManager {
     public boolean releaseSeats(String showtimeId, List<String> seatIds, String clientId)
             throws CinemaException {
         validateSeatRequest(showtimeId, seatIds, clientId);
+        try {
+            ensureShowtimeExists(showtimeId);
+        } catch (SQLException e) {
+            throw new CinemaException(ErrorCode.SERVER_ERROR, "Lỗi CSDL khi kiểm tra suất chiếu", e);
+        }
 
         List<Seat> releasedSeats;
         synchronized (getShowtimeLock(showtimeId)) {
@@ -157,13 +196,17 @@ public class TicketManager {
 
         if (!releasedSeats.isEmpty()) {
             sessionRegistry.broadcastSeatUpdate(showtimeId, releasedSeats);
+            // TB-04: Cập nhật đơn PENDING_PAYMENT tương ứng khi nhả ghế thủ công
+            if (lifecycleListener != null) {
+                lifecycleListener.onSeatsReleased(showtimeId, releasedSeats, false);
+            }
             return true;
         }
         return false;
     }
 
     /**
-     * Giải phóng toàn bộ ghế đang giữ của một Client khi ngắt kết nối đột ngột.
+     * Giải phóng toàn bộ ghế đang giữ của một Client khi ngắt kết nối đột ngột (xử lý từng suất chiếu, không đệ quy).
      */
     public void releaseAllSeatsForClient(String clientId) {
         if (clientId == null || clientId.isBlank()) {
@@ -171,73 +214,79 @@ public class TicketManager {
         }
         Set<String> touchedShowtimes = clientHeldShowtimes.remove(clientId);
         try {
-            Map<String, List<Seat>> releasedByShowtime;
             if (touchedShowtimes != null && !touchedShowtimes.isEmpty()) {
                 List<String> sortedShowtimes = new ArrayList<>(touchedShowtimes);
                 sortedShowtimes.sort(String::compareTo);
-                releasedByShowtime = releaseForClientWithLocks(clientId, sortedShowtimes, 0);
-            } else {
-                releasedByShowtime = seatRepository.releaseSeatsHeldByClient(clientId);
-            }
-
-            releasedByShowtime.forEach((showtimeId, seats) -> {
-                sessionRegistry.broadcastSeatUpdate(showtimeId, seats);
-                if (lifecycleListener != null) {
-                    lifecycleListener.onSeatsReleased(showtimeId, seats, false);
+                for (String showtimeId : sortedShowtimes) {
+                    List<Seat> released;
+                    synchronized (getShowtimeLock(showtimeId)) {
+                        released = seatRepository.releaseSeatsHeldByClientForShowtime(clientId, showtimeId);
+                    }
+                    notifySeatsReleased(showtimeId, released, false);
                 }
-            });
+            } else {
+                Map<String, List<Seat>> releasedByShowtime = seatRepository.releaseSeatsHeldByClient(clientId);
+                releasedByShowtime.forEach((showtimeId, seats) -> notifySeatsReleased(showtimeId, seats, false));
+            }
         } catch (SQLException e) {
-            System.err.println("[TicketManager] Lỗi giải phóng ghế khi client " + clientId + " ngắt kết nối: " + e.getMessage());
-        }
-    }
-
-    private Map<String, List<Seat>> releaseForClientWithLocks(String clientId,
-                                                              List<String> sortedShowtimes,
-                                                              int index) throws SQLException {
-        if (index >= sortedShowtimes.size()) {
-            return seatRepository.releaseSeatsHeldByClient(clientId);
-        }
-        synchronized (getShowtimeLock(sortedShowtimes.get(index))) {
-            return releaseForClientWithLocks(clientId, sortedShowtimes, index + 1);
+            log.error("Lỗi giải phóng ghế khi client {} ngắt kết nối: {}", clientId, e.getMessage());
         }
     }
 
     /**
-     * Quét và trả lại các ghế giữ quá hạn TTL về trạng thái AVAILABLE.
+     * Quét và trả lại các ghế giữ quá hạn TTL theo từng suất chiếu riêng biệt (TB-01: không khóa toàn rạp, không đệ quy).
      */
     public int releaseExpiredHolds() {
         try {
-            Map<String, List<Seat>> releasedByShowtime = releaseExpiredWithLocks();
+            Instant now = Instant.now();
+            List<String> expiredShowtimes = seatRepository.findShowtimeIdsWithExpiredHolds(now);
             int totalReleased = 0;
-            for (Map.Entry<String, List<Seat>> entry : releasedByShowtime.entrySet()) {
-                List<Seat> seats = entry.getValue();
-                totalReleased += seats.size();
-                sessionRegistry.broadcastSeatUpdate(entry.getKey(), seats);
-                if (lifecycleListener != null) {
-                    lifecycleListener.onSeatsReleased(entry.getKey(), seats, true);
+
+            if (expiredShowtimes != null) {
+                for (String showtimeId : expiredShowtimes) {
+                    List<Seat> released;
+                    synchronized (getShowtimeLock(showtimeId)) {
+                        released = seatRepository.releaseExpiredHoldsForShowtime(showtimeId, now);
+                    }
+                    totalReleased += released.size();
+                    notifySeatsReleased(showtimeId, released, true);
+                }
+                return totalReleased;
+            }
+
+            // Fallback cho test stub in-memory (db == null)
+            List<String> knownShowtimes = new ArrayList<>(showtimeLocks.keySet());
+            knownShowtimes.sort(String::compareTo);
+            for (String showtimeId : knownShowtimes) {
+                Map<String, List<Seat>> releasedMap;
+                synchronized (getShowtimeLock(showtimeId)) {
+                    releasedMap = seatRepository.releaseExpiredHolds(now);
+                }
+                for (Map.Entry<String, List<Seat>> entry : releasedMap.entrySet()) {
+                    totalReleased += entry.getValue().size();
+                    notifySeatsReleased(entry.getKey(), entry.getValue(), true);
                 }
             }
             return totalReleased;
         } catch (SQLException e) {
-            System.err.println("[TicketManager] Lỗi quét ghế hết hạn: " + e.getMessage());
+            log.error("Lỗi quét ghế hết hạn: {}", e.getMessage());
             return 0;
         }
     }
 
-    private Map<String, List<Seat>> releaseExpiredWithLocks() throws SQLException {
-        List<String> knownShowtimes = new ArrayList<>(showtimeLocks.keySet());
-        knownShowtimes.sort(String::compareTo);
-        return releaseExpiredRecursive(knownShowtimes, 0, Instant.now());
+    private void notifySeatsReleased(String showtimeId, List<Seat> seats, boolean expired) {
+        if (seats == null || seats.isEmpty()) {
+            return;
+        }
+        sessionRegistry.broadcastSeatUpdate(showtimeId, seats);
+        if (lifecycleListener != null) {
+            lifecycleListener.onSeatsReleased(showtimeId, seats, expired);
+        }
     }
 
-    private Map<String, List<Seat>> releaseExpiredRecursive(List<String> sortedShowtimes,
-                                                            int index,
-                                                            Instant now) throws SQLException {
-        if (index >= sortedShowtimes.size()) {
-            return seatRepository.releaseExpiredHolds(now);
-        }
-        synchronized (getShowtimeLock(sortedShowtimes.get(index))) {
-            return releaseExpiredRecursive(sortedShowtimes, index + 1, now);
+    private void ensureShowtimeExists(String showtimeId) throws SQLException, InvalidBookingException {
+        if (!showtimeRepository.existsById(showtimeId)) {
+            throw new InvalidBookingException(ErrorCode.RESOURCE_NOT_FOUND, "Suất chiếu không tồn tại: " + showtimeId);
         }
     }
 

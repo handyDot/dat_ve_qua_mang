@@ -24,6 +24,11 @@ public class AppConfig {
         this.dotenv = loadDotenv();
     }
 
+    public AppConfig(Properties customProperties) {
+        this.properties = customProperties != null ? customProperties : new Properties();
+        this.dotenv = loadDotenv();
+    }
+
     private Properties loadProperties() {
         Properties props = new Properties();
         try (InputStream is = AppConfig.class.getClassLoader().getResourceAsStream(PROPERTIES_FILE)) {
@@ -102,6 +107,10 @@ public class AppConfig {
         return getIntProperty("server.thread.pool.size", 50);
     }
 
+    public int getClientReadTimeoutSeconds() {
+        return getIntProperty("server.client.read.timeout.seconds", 60);
+    }
+
     // --- Seat Hold TTL ---
 
     public int getSeatHoldDurationSeconds() {
@@ -110,6 +119,14 @@ public class AppConfig {
 
     public int getSeatCleanupIntervalSeconds() {
         return getIntProperty("seat.cleanup.interval.seconds", 5);
+    }
+
+    public int getMaxSeatsPerHold() {
+        return getIntProperty("seat.max.per.hold", 8);
+    }
+
+    public boolean isRequireAuthForBooking() {
+        return getBoolProperty("security.require.auth.for.booking", true);
     }
 
     // --- SQL Server ---
@@ -131,7 +148,12 @@ public class AppConfig {
     }
 
     public boolean isDbTrustServerCertificate() {
-        return getBoolProperty("db.trustServerCertificate", true);
+        String envOverride = getSecret("DB_TRUST_SERVER_CERTIFICATE", "");
+        if (!envOverride.isBlank()) {
+            return Boolean.parseBoolean(envOverride);
+        }
+        // T-02: Mặc định false để bảo vệ xác thực chứng chỉ TLS khi triển khai thật
+        return getBoolProperty("db.trustServerCertificate", false);
     }
 
     public int getDbPoolMaxSize() {
@@ -192,6 +214,10 @@ public class AppConfig {
         return getProperty("payment.mode", "MOCK");
     }
 
+    public boolean isMockPaymentEnabled() {
+        return "MOCK".equalsIgnoreCase(getPaymentMode());
+    }
+
     public int getPaymentCallbackPort() {
         return getIntProperty("payment.callback.port", 8080);
     }
@@ -231,6 +257,16 @@ public class AppConfig {
 
     public String getMoMoEndpoint() {
         return getSecret("MOMO_ENDPOINT", "https://test-payment.momo.vn/v2/gateway/api/create");
+    }
+
+    public String getMoMoReturnUrl() {
+        return getSecret("MOMO_RETURN_URL",
+                "http://localhost:" + getPaymentCallbackPort() + "/api/payment/momo-return");
+    }
+
+    public String getMoMoIpnUrl() {
+        return getSecret("MOMO_IPN_URL",
+                "http://localhost:" + getPaymentCallbackPort() + "/api/payment/momo-ipn");
     }
 
     // --- Twilio SMS ---

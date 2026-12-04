@@ -73,6 +73,10 @@ public class ServerListenerThread extends Thread {
     private void dispatchMessage(Message msg) {
         MessageType type = msg.getType();
         if (type == MessageType.WELCOME) {
+            if (!msg.isSuccess()) {
+                handleDisconnect(msg.getErrorMessage() != null ? msg.getErrorMessage() : "Server từ chối kết nối");
+                return;
+            }
             WelcomeEvent welcome = msg.getPayloadAs(WelcomeEvent.class);
             if (welcome != null && welcomeConsumer != null) {
                 welcomeConsumer.accept(welcome);

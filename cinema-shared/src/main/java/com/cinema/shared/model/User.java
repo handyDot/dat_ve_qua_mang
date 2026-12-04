@@ -2,6 +2,7 @@ package com.cinema.shared.model;
 
 import java.io.Serial;
 import java.io.Serializable;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -28,9 +29,16 @@ public class User implements Serializable {
     public User(String id, String fullName, String email, String phone, String role) {
         this.id = id;
         this.fullName = fullName;
-        this.email = email;
+        this.email = normalizeEmail(email);
         this.phone = phone;
         this.role = role != null ? role : "CUSTOMER";
+    }
+
+    /**
+     * Chuẩn hóa địa chỉ email thống nhất (trim + chữ thường) cho toàn bộ hệ thống (T-01).
+     */
+    public static String normalizeEmail(String email) {
+        return email == null ? null : email.trim().toLowerCase(Locale.ROOT);
     }
 
     public String getId() {
@@ -54,7 +62,7 @@ public class User implements Serializable {
     }
 
     public void setEmail(String email) {
-        this.email = email;
+        this.email = normalizeEmail(email);
     }
 
     public String getPhone() {

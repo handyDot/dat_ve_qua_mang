@@ -32,7 +32,7 @@ public class UserRepository {
                 """;
         try (Connection conn = db.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, email.trim());
+            ps.setString(1, User.normalizeEmail(email));
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     User user = new User(
@@ -53,6 +53,7 @@ public class UserRepository {
             throws SQLException {
         String userId = "USR-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
         String normalizedRole = (role == null || role.isBlank()) ? "CUSTOMER" : role;
+        String normalizedEmail = User.normalizeEmail(email);
         String sql = """
                 INSERT INTO dbo.Users (UserId, FullName, Email, Phone, PasswordHash, Role)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -61,13 +62,13 @@ public class UserRepository {
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, userId);
             ps.setString(2, fullName.trim());
-            ps.setString(3, email.trim().toLowerCase());
+            ps.setString(3, normalizedEmail);
             ps.setString(4, phone.trim());
             ps.setString(5, passwordHash);
             ps.setString(6, normalizedRole);
             ps.executeUpdate();
         }
-        return new User(userId, fullName.trim(), email.trim().toLowerCase(), phone.trim(), normalizedRole);
+        return new User(userId, fullName.trim(), normalizedEmail, phone.trim(), normalizedRole);
     }
 
     public User activateGuestAccount(String userId, String fullName, String phone, String passwordHash)

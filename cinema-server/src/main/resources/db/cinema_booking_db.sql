@@ -76,15 +76,17 @@ GO
 
 -- Bảng Đơn đặt vé (com.cinema.shared.enums.BookingStatus & PaymentMethod)
 CREATE TABLE dbo.Bookings (
-    BookingId     VARCHAR(50)    NOT NULL PRIMARY KEY,
-    UserId        VARCHAR(50)    NOT NULL,
-    ShowtimeId    VARCHAR(50)    NOT NULL,
-    TotalAmount   DECIMAL(18, 2) NOT NULL CHECK (TotalAmount >= 0),
-    PaymentMethod VARCHAR(20)    NOT NULL CHECK (PaymentMethod IN ('VNPAY', 'MOMO', 'MOCK')),
-    Status        VARCHAR(20)    NOT NULL DEFAULT 'PENDING_PAYMENT'
-                  CHECK (Status IN ('PENDING_PAYMENT', 'PAID', 'CANCELLED', 'EXPIRED', 'FAILED')),
-    CreatedAt     DATETIME2      NOT NULL DEFAULT SYSUTCDATETIME(),
-    PaidAt        DATETIME2      NULL,
+    BookingId      VARCHAR(50)    NOT NULL PRIMARY KEY,
+    UserId         VARCHAR(50)    NOT NULL,
+    ShowtimeId     VARCHAR(50)    NOT NULL,
+    SeatIds        VARCHAR(500)   NULL,
+    HeldByClientId VARCHAR(100)   NULL,
+    TotalAmount    DECIMAL(18, 2) NOT NULL CHECK (TotalAmount >= 0),
+    PaymentMethod  VARCHAR(20)    NOT NULL CHECK (PaymentMethod IN ('VNPAY', 'MOMO', 'MOCK')),
+    Status         VARCHAR(20)    NOT NULL DEFAULT 'PENDING_PAYMENT'
+                   CHECK (Status IN ('PENDING_PAYMENT', 'PAID', 'PAID_EXPIRED', 'CANCELLED', 'EXPIRED', 'FAILED')),
+    CreatedAt      DATETIME2      NOT NULL DEFAULT SYSUTCDATETIME(),
+    PaidAt         DATETIME2      NULL,
 
     CONSTRAINT FK_Bookings_Users     FOREIGN KEY (UserId)     REFERENCES dbo.Users(UserId),
     CONSTRAINT FK_Bookings_Showtimes FOREIGN KEY (ShowtimeId) REFERENCES dbo.Showtimes(ShowtimeId)

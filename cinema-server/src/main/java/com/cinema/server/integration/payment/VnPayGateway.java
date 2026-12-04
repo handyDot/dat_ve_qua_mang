@@ -18,10 +18,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -75,7 +77,8 @@ public class VnPayGateway implements PaymentGateway {
         params.put("vnp_ReturnUrl", config.getVnPayReturnUrl());
         params.put("vnp_IpAddr", (clientIp != null && !clientIp.isBlank()) ? clientIp : "127.0.0.1");
         params.put("vnp_CreateDate", VNP_TIME_FMT.format(now));
-        params.put("vnp_ExpireDate", VNP_TIME_FMT.format(now.plusMinutes(15)));
+        long expireSeconds = Math.max(60L, config.getSeatHoldDurationSeconds() - 15L);
+        params.put("vnp_ExpireDate", VNP_TIME_FMT.format(now.plusSeconds(expireSeconds)));
 
         String query = buildEncodedQuery(params);
         String secureHash = hmacSha512(hashSecret, query);
@@ -98,7 +101,9 @@ public class VnPayGateway implements PaymentGateway {
 
         String signData = buildEncodedQuery(sorted);
         String expectedHash = hmacSha512(hashSecret, signData);
-        boolean validSignature = expectedHash.equalsIgnoreCase(receivedHash);
+        boolean validSignature = MessageDigest.isEqual(
+                expectedHash.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8),
+                receivedHash.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8));
 
         String responseCode = params.get("vnp_ResponseCode");
         String txStatus = params.getOrDefault("vnp_TransactionStatus", responseCode);
@@ -106,10 +111,22 @@ public class VnPayGateway implements PaymentGateway {
 
         String bookingId = params.get("vnp_TxnRef");
         String transactionNo = params.get("vnp_TransactionNo");
+        BigDecimal paidAmount = parseVnpAmount(params.get("vnp_Amount"));
         String message = success ? "Thanh toán VNPay thành công"
                 : (!validSignature ? "Sai chữ ký bảo mật VNPay" : "VNPay trả về mã lỗi: " + responseCode);
 
-        return new PaymentCallbackResult(validSignature, success, bookingId, transactionNo, message);
+        return new PaymentCallbackResult(validSignature, success, bookingId, transactionNo, paidAmount, message);
+    }
+
+    private BigDecimal parseVnpAmount(String rawAmount) {
+        if (rawAmount == null || rawAmount.isBlank()) {
+            return null;
+        }
+        try {
+            return new BigDecimal(rawAmount.trim()).divide(BigDecimal.valueOf(100));
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     /**

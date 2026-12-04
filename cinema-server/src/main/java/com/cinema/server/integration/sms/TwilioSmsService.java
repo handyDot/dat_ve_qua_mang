@@ -4,6 +4,8 @@ import com.cinema.server.config.AppConfig;
 import com.cinema.shared.model.Ticket;
 import com.cinema.shared.model.User;
 import com.cinema.shared.protocol.dto.BookingResultResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.net.URLEncoder;
@@ -20,6 +22,8 @@ import java.util.stream.Collectors;
  * Nếu chưa cấu hình Twilio trong .env, tự động chuyển sang ghi log mô phỏng (không làm lỗi đơn hàng).
  */
 public class TwilioSmsService implements SmsService {
+
+    private static final Logger log = LoggerFactory.getLogger(TwilioSmsService.class);
 
     private final AppConfig config;
     private final HttpClient httpClient;
@@ -55,7 +59,7 @@ public class TwilioSmsService implements SmsService {
 
         String toPhone = normalizeVietnamPhone(customer.getPhone());
         if (!isConfigured()) {
-            System.out.println("[TwilioSmsService-MockFallback] Sẽ gửi SMS tới " + toPhone + ": " + smsBody);
+            log.info("[MockFallback] Sẽ gửi SMS tới {}: {}", toPhone, smsBody);
             return;
         }
 
@@ -80,12 +84,12 @@ public class TwilioSmsService implements SmsService {
 
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
-                System.out.println("[TwilioSmsService] Đã gửi SMS tới " + toPhone + " (Đơn " + booking.getBookingId() + ")");
+                log.info("Đã gửi SMS tới {} (Đơn {})", toPhone, booking.getBookingId());
             } else {
-                System.err.println("[TwilioSmsService] Twilio trả về HTTP " + response.statusCode() + ": " + response.body());
+                log.error("Twilio trả về HTTP {}: {}", response.statusCode(), response.body());
             }
         } catch (Exception e) {
-            System.err.println("[TwilioSmsService] Lỗi gửi SMS tới " + toPhone + ": " + e.getMessage());
+            log.error("Lỗi gửi SMS tới {}: {}", toPhone, e.getMessage());
         }
     }
 

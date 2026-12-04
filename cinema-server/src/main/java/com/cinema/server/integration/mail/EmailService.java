@@ -15,6 +15,8 @@ import jakarta.mail.internet.MimeBodyPart;
 import jakarta.mail.internet.MimeMessage;
 import jakarta.mail.internet.MimeMultipart;
 import jakarta.mail.util.ByteArrayDataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.UnsupportedEncodingException;
 import java.time.format.DateTimeFormatter;
@@ -26,6 +28,7 @@ import java.util.Properties;
  */
 public class EmailService {
 
+    private static final Logger log = LoggerFactory.getLogger(EmailService.class);
     private static final DateTimeFormatter SHOWTIME_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
 
     private final AppConfig config;
@@ -43,8 +46,8 @@ public class EmailService {
             return;
         }
         if (!isConfigured()) {
-            System.out.println("[EmailService] Bỏ qua gửi email tới " + customer.getEmail()
-                    + " (chưa cấu hình SMTP_USERNAME / SMTP_APP_PASSWORD trong .env)");
+            log.info("Bỏ qua gửi email tới {} (chưa cấu hình SMTP_USERNAME / SMTP_APP_PASSWORD trong .env)",
+                    customer.getEmail());
             return;
         }
 
@@ -87,10 +90,9 @@ public class EmailService {
 
             message.setContent(relatedMultipart);
             Transport.send(message);
-            System.out.println("[EmailService] Đã gửi vé điện tử QR tới " + customer.getEmail()
-                    + " (Đơn " + booking.getBookingId() + ")");
+            log.info("Đã gửi vé điện tử QR tới {} (Đơn {})", customer.getEmail(), booking.getBookingId());
         } catch (MessagingException | UnsupportedEncodingException e) {
-            System.err.println("[EmailService] Gửi email thất bại tới " + customer.getEmail() + ": " + e.getMessage());
+            log.error("Gửi email thất bại tới {}: {}", customer.getEmail(), e.getMessage());
         }
     }
 
