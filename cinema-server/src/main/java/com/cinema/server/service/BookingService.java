@@ -1,5 +1,6 @@
 package com.cinema.server.service;
 
+import com.cinema.server.integration.payment.PaymentGateway;
 import com.cinema.server.network.ClientHandler;
 import com.cinema.server.network.ClientSessionRegistry;
 import com.cinema.server.repository.BookingRepository;
@@ -21,12 +22,14 @@ import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Điều phối lõi nghiệp vụ đặt vé:
- * tạo đơn chờ thanh toán, chốt vé BOOKED dưới khóa đồng bộ showtimeLock và phát sóng cập nhật.
+ * Điều phối nghiệp vụ đặt vé:
+ * khởi tạo cổng thanh toán, chốt vé BOOKED dưới khóa đồng bộ showtimeLock,
+ * phát sóng cập nhật và kích hoạt gửi Email QR / SMS bất đồng bộ.
  */
 public class BookingService implements ClientHandler.BookingCommandDelegate, TicketManager.SeatLifecycleListener {
 
@@ -35,6 +38,7 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
             String showtimeId,
             List<String> seatIds,
             String clientId,
+            User customer,
             PaymentMethod paymentMethod,
             BigDecimal totalAmount,
             Instant holdExpiresAt
@@ -44,6 +48,8 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
     private final BookingRepository bookingRepository;
     private final TicketManager ticketManager;
     private final ClientSessionRegistry sessionRegistry;
+    private final Map<PaymentMethod, PaymentGateway> paymentGateways;
+    private final NotificationDispatcher notificationDispatcher;
 
     private final ConcurrentHashMap<String, PendingBookingContext> pendingBookings = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, BookingResultResponse> completedBookings = new ConcurrentHashMap<>();
@@ -51,9 +57,19 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
     public BookingService(BookingRepository bookingRepository,
                           TicketManager ticketManager,
                           ClientSessionRegistry sessionRegistry) {
+        this(bookingRepository, ticketManager, sessionRegistry, Map.of(), null);
+    }
+
+    public BookingService(BookingRepository bookingRepository,
+                          TicketManager ticketManager,
+                          ClientSessionRegistry sessionRegistry,
+                          Map<PaymentMethod, PaymentGateway> paymentGateways,
+                          NotificationDispatcher notificationDispatcher) {
         this.bookingRepository = bookingRepository;
         this.ticketManager = ticketManager;
         this.sessionRegistry = sessionRegistry;
+        this.paymentGateways = paymentGateways != null ? paymentGateways : Map.of();
+        this.notificationDispatcher = notificationDispatcher;
     }
 
     @Override
@@ -80,19 +96,38 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
             }
         }
 
+        String paymentUrl = null;
+        String qrData = "PAY|" + method.name() + "|" + pendingRecord.bookingId() + "|" + pendingRecord.totalAmount();
+
+        PaymentGateway gateway = paymentGateways.get(method);
+        if (gateway != null) {
+            try {
+                PaymentGateway.PaymentCreationResult created = gateway.createPayment(
+                        pendingRecord.bookingId(),
+                        pendingRecord.totalAmount(),
+                        "Thanh toan ve xem phim " + pendingRecord.bookingId(),
+                        "127.0.0.1"
+                );
+                paymentUrl = created.paymentUrl();
+                qrData = created.qrData();
+            } catch (CinemaException ex) {
+                markBookingStatusQuietly(pendingRecord.bookingId(), BookingStatus.FAILED, ex.getMessage());
+                throw ex;
+            }
+        }
+
         PendingBookingContext context = new PendingBookingContext(
                 pendingRecord.bookingId(),
                 showtimeId,
                 seatIds,
                 clientId,
+                request.getCustomer(),
                 method,
                 pendingRecord.totalAmount(),
                 pendingRecord.holdExpiresAt()
         );
         pendingBookings.put(pendingRecord.bookingId(), context);
 
-        String qrData = "PAY|" + method.name() + "|" + pendingRecord.bookingId() + "|" + pendingRecord.totalAmount();
-        String paymentUrl = method == PaymentMethod.MOCK ? null : "";
         return new PaymentInitResponse(
                 pendingRecord.bookingId(),
                 method,
@@ -122,8 +157,42 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
             throw new InvalidBookingException(ErrorCode.UNAUTHORIZED,
                     "Bạn không có quyền xác nhận đơn đặt vé của phiên khác");
         }
+        if (context.paymentMethod() != PaymentMethod.MOCK) {
+            throw new InvalidBookingException(ErrorCode.PAYMENT_FAILED,
+                    "Đơn thanh toán qua " + context.paymentMethod() + " phải được xác nhận qua cổng thanh toán");
+        }
 
-        return completeBookingInternal(bookingId, "MOCK-" + bookingId, "CONFIRMED_CORE");
+        return completeBookingInternal(bookingId, "MOCK-" + bookingId, "CONFIRMED_MOCK");
+    }
+
+    /**
+     * Xử lý callback / IPN từ PaymentCallbackServer (VNPay, MoMo, hoặc Mock URL).
+     */
+    public void handlePaymentCallback(PaymentMethod method,
+                                      PaymentGateway.PaymentCallbackResult callbackResult,
+                                      String rawPayload) throws CinemaException {
+        String bookingId = callbackResult.bookingId();
+        if (bookingId == null || bookingId.isBlank()) {
+            throw new InvalidBookingException("Thiếu mã đơn đặt vé từ callback thanh toán");
+        }
+
+        PendingBookingContext context = pendingBookings.get(bookingId);
+        if (!callbackResult.validSignature() || !callbackResult.success()) {
+            if (context != null && pendingBookings.remove(bookingId, context)) {
+                markBookingStatusQuietly(bookingId, BookingStatus.FAILED, callbackResult.message());
+                ticketManager.releaseSeats(context.showtimeId(), context.seatIds(), context.clientId());
+            }
+            throw new CinemaException(ErrorCode.PAYMENT_FAILED, callbackResult.message());
+        }
+
+        BookingResultResponse result = completeBookingInternal(
+                bookingId,
+                callbackResult.transactionCode(),
+                rawPayload
+        );
+        if (context != null) {
+            pushBookingCompletedToClient(context.clientId(), result);
+        }
     }
 
     /**
@@ -172,8 +241,11 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         );
         completedBookings.put(bookingId, response);
 
-        // Broadcast bên ngoài synchronized lock để cập nhật sơ đồ ghế cho các Client khác
+        // Broadcast và gửi Email/SMS ngoài khối synchronized
         sessionRegistry.broadcastSeatUpdate(context.showtimeId(), result.bookedSeats());
+        if (notificationDispatcher != null) {
+            notificationDispatcher.dispatchBookingConfirmation(context.customer(), response);
+        }
         return response;
     }
 
@@ -234,9 +306,6 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         return true;
     }
 
-    /**
-     * Đồng bộ trạng thái Bookings khi ghế bị thu hồi do hết hạn TTL hoặc Client mất kết nối.
-     */
     @Override
     public void onSeatsReleased(String showtimeId, List<Seat> releasedSeats, boolean expired) {
         if (releasedSeats == null || releasedSeats.isEmpty()) {
@@ -260,9 +329,6 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
         }
     }
 
-    /**
-     * Đẩy gói tin BOOKING_COMPLETED xuống Client khi webhook bên ngoài xác nhận giao dịch thành công.
-     */
     public void pushBookingCompletedToClient(String clientId, BookingResultResponse result) {
         sessionRegistry.sendToClient(clientId, Message.push(MessageType.BOOKING_COMPLETED, result));
     }

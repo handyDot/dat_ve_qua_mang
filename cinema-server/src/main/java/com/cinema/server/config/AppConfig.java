@@ -9,8 +9,8 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 /**
- * Nạp tập trung cấu hình từ application.properties (resources) và biến môi trường (.env).
- * Tuyệt đối không hardcode mật khẩu hay API keys trong mã nguồn.
+ * Nạp tập trung cấu hình từ application.properties (resources) và biến môi
+ * trường (.env).
  */
 public class AppConfig {
 
@@ -38,7 +38,8 @@ public class AppConfig {
     }
 
     private Dotenv loadDotenv() {
-        // Hỗ trợ chạy từ thư mục gốc project (dat_ve_qua_mang) hoặc từ module con (cinema-server)
+        // Hỗ trợ chạy từ thư mục gốc project (dat_ve_qua_mang) hoặc từ module con
+        // (cinema-server)
         String directory = ".";
         if (!Files.exists(Path.of(".env")) && Files.exists(Path.of("cinema-server", ".env"))) {
             directory = "cinema-server";
@@ -81,7 +82,8 @@ public class AppConfig {
     private String requireSecret(String key) {
         String value = getSecret(key, null);
         if (value == null || value.isBlank()) {
-            throw new IllegalStateException("Thiếu biến môi trường bắt buộc '" + key + "' trong file .env hoặc System Env");
+            throw new IllegalStateException(
+                    "Thiếu biến môi trường bắt buộc '" + key + "' trong file .env hoặc System Env");
         }
         return value;
     }
@@ -143,8 +145,7 @@ public class AppConfig {
                 getDbPort(),
                 getDbName(),
                 isDbEncrypt(),
-                isDbTrustServerCertificate()
-        );
+                isDbTrustServerCertificate());
     }
 
     public String getDbUsername() {
@@ -212,7 +213,8 @@ public class AppConfig {
     }
 
     public String getVnPayReturnUrl() {
-        return getSecret("VNPAY_RETURN_URL", "http://localhost:" + getPaymentCallbackPort() + "/api/payment/vnpay-return");
+        return getSecret("VNPAY_RETURN_URL",
+                "http://localhost:" + getPaymentCallbackPort() + "/api/payment/vnpay-return");
     }
 
     public String getMoMoPartnerCode() {

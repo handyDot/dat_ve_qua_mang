@@ -1,33 +1,7 @@
--- ====================================================================
--- HỆ THỐNG ĐẶT VÉ XEM PHIM QUA MẠNG (SQL SERVER)
--- Khớp 100% với các Model & Enum trong module cinema-shared
--- ====================================================================
-
-IF DB_ID(N'CinemaBookingDB') IS NULL
-BEGIN
-    CREATE DATABASE CinemaBookingDB;
-END
-GO
+CREATE DATABASE CinemaBookingDB;
 
 USE CinemaBookingDB;
 GO
-
--- ====================================================================
--- 1. XÓA BẢNG CŨ (NẾU CHẠY LẠI SCRIPT TỪ ĐẦU)
--- ====================================================================
-IF OBJECT_ID(N'dbo.Payments', N'U') IS NOT NULL DROP TABLE dbo.Payments;
-IF OBJECT_ID(N'dbo.Tickets', N'U') IS NOT NULL DROP TABLE dbo.Tickets;
-IF OBJECT_ID(N'dbo.Bookings', N'U') IS NOT NULL DROP TABLE dbo.Bookings;
-IF OBJECT_ID(N'dbo.ShowtimeSeats', N'U') IS NOT NULL DROP TABLE dbo.ShowtimeSeats;
-IF OBJECT_ID(N'dbo.Showtimes', N'U') IS NOT NULL DROP TABLE dbo.Showtimes;
-IF OBJECT_ID(N'dbo.CinemaRooms', N'U') IS NOT NULL DROP TABLE dbo.CinemaRooms;
-IF OBJECT_ID(N'dbo.Movies', N'U') IS NOT NULL DROP TABLE dbo.Movies;
-IF OBJECT_ID(N'dbo.Users', N'U') IS NOT NULL DROP TABLE dbo.Users;
-GO
-
--- ====================================================================
--- 2. TẠO BẢNG DỮ LIỆU
--- ====================================================================
 
 -- Bảng Khách hàng (com.cinema.shared.model.User)
 CREATE TABLE dbo.Users (
@@ -237,3 +211,5 @@ UNION ALL SELECT 'CinemaRooms', COUNT(*) FROM dbo.CinemaRooms
 UNION ALL SELECT 'Showtimes', COUNT(*) FROM dbo.Showtimes
 UNION ALL SELECT 'ShowtimeSeats', COUNT(*) FROM dbo.ShowtimeSeats;
 GO
+
+select * from Users;
