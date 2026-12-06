@@ -140,6 +140,8 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
                         extendedExpiry
                 );
             } catch (SQLException e) {
+                log.error("Lỗi CSDL khi khởi tạo đơn đặt vé (showtimeId={}, clientId={}): {}",
+                        showtimeId, clientId, e.getMessage(), e);
                 throw new CinemaException(ErrorCode.SERVER_ERROR, "Lỗi CSDL khi khởi tạo đơn đặt vé", e);
             }
         }
@@ -357,6 +359,7 @@ public class BookingService implements ClientHandler.BookingCommandDelegate, Tic
                 markBookingStatusQuietly(bookingId, BookingStatus.EXPIRED, ex.getMessage());
                 throw ex;
             } catch (SQLException e) {
+                log.error("Lỗi CSDL khi chốt vé đơn {}: {}", bookingId, e.getMessage(), e);
                 throw new CinemaException(ErrorCode.SERVER_ERROR, "Lỗi CSDL khi chốt vé", e);
             }
 
