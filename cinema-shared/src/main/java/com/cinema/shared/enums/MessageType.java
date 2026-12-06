@@ -4,10 +4,11 @@ package com.cinema.shared.enums;
  * Định nghĩa các loại thông điệp giao tiếp giữa Client và Server qua TCP Socket.
  */
 public enum MessageType {
-    // Xác thực người dùng
+    // Xác thực người dùng & khôi phục phiên
     REGISTER,
     LOGIN,
     LOGOUT,
+    RESUME_SESSION,
 
     // Tra cứu thông tin
     GET_MOVIES,

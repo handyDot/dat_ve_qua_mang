@@ -5,11 +5,19 @@ import com.cinema.shared.enums.MessageType;
 import com.cinema.shared.enums.SeatStatus;
 import com.cinema.shared.enums.SeatType;
 import com.cinema.shared.model.Seat;
+import com.cinema.shared.model.User;
+import com.cinema.shared.protocol.DiscoveryProtocol;
 import com.cinema.shared.protocol.Message;
 import com.cinema.shared.protocol.SerializationFilter;
+import com.cinema.shared.protocol.TlsContextFactory;
+import com.cinema.shared.protocol.dto.AuthResponse;
 import com.cinema.shared.protocol.dto.HoldSeatRequest;
 import com.cinema.shared.protocol.dto.HoldSeatResponse;
+import com.cinema.shared.protocol.dto.ResumeSessionRequest;
+import com.cinema.shared.protocol.dto.ResumeSessionResponse;
 import org.junit.jupiter.api.Test;
+
+import javax.net.ssl.SSLContext;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -80,6 +88,58 @@ class MessageSerializationTest {
             ois.setObjectInputFilter(SerializationFilter.createProtocolFilter());
             assertThrows(InvalidClassException.class, ois::readObject);
         }
+    }
+
+    @Test
+    void shouldSerializeAndDeserializeSessionResumeMessagesAndLoadTlsContext() throws Exception {
+        User user = new User("USR-9", "Tran B", "b@cinema.vn", "0909998888");
+        AuthResponse auth = new AuthResponse(user, "CLI-ORIG", "TOKEN-ABC-123");
+        Message authRestored = roundTrip(Message.ok("REQ-AUTH", MessageType.LOGIN, auth));
+        AuthResponse authDto = authRestored.getPayloadAs(AuthResponse.class);
+        assertEquals("CLI-ORIG", authDto.getSessionClientId());
+        assertEquals("TOKEN-ABC-123", authDto.getSessionToken());
+
+        Message resumeReq = Message.request(MessageType.RESUME_SESSION, "CLI-TEMP",
+                new ResumeSessionRequest("TOKEN-ABC-123", "ST-02"));
+        ResumeSessionRequest reqDto = roundTrip(resumeReq).getPayloadAs(ResumeSessionRequest.class);
+        assertEquals("TOKEN-ABC-123", reqDto.getSessionToken());
+        assertEquals("ST-02", reqDto.getLastShowtimeId());
+
+        Message resumeRes = Message.ok(resumeReq.getRequestId(), MessageType.RESUME_SESSION,
+                new ResumeSessionResponse("CLI-ORIG", "TOKEN-ABC-123", user, "ST-02"));
+        ResumeSessionResponse resDto = roundTrip(resumeRes).getPayloadAs(ResumeSessionResponse.class);
+        assertEquals("CLI-ORIG", resDto.getClientId());
+        assertEquals("b@cinema.vn", resDto.getUser().getEmail());
+
+        SSLContext serverCtx = TlsContextFactory.createServerSslContext(
+                new TlsContextFactory.TlsServerConfig(true, "certs/cinema-server.p12", "cinema-dev-tls-2026", "PKCS12"));
+        SSLContext clientCtx = TlsContextFactory.createClientSslContext(
+                new TlsContextFactory.TlsClientConfig(true, "certs/cinema-truststore.p12", "cinema-dev-tls-2026", "PKCS12", true));
+        assertNotNull(serverCtx);
+        assertNotNull(clientCtx);
+    }
+
+    @Test
+    void shouldEncodeAndValidateUdpDiscoveryPacketsSafely() {
+        byte[] reqBytes = DiscoveryProtocol.buildDiscoverRequest("abc12345");
+        DiscoveryProtocol.DiscoverRequest req = DiscoveryProtocol.parseDiscoverRequest(reqBytes, reqBytes.length);
+        assertNotNull(req);
+        assertEquals("abc12345", req.nonce());
+
+        byte[] resBytes = DiscoveryProtocol.buildOfferResponse("abc12345", 8888, true, "RapDemo|Hanoi");
+        DiscoveryProtocol.DiscoveredServer offered = DiscoveryProtocol.parseOfferResponse(
+                resBytes, resBytes.length, "abc12345", "192.168.1.10", 4);
+        assertNotNull(offered);
+        assertEquals("192.168.1.10", offered.host());
+        assertEquals(8888, offered.tcpPort());
+        assertTrue(offered.tlsEnabled());
+        assertEquals("RapDemo-Hanoi", offered.serverName());
+
+        // Từ chối khi nonce không khớp hoặc port ngoài phạm vi
+        assertEquals(null, DiscoveryProtocol.parseOfferResponse(
+                resBytes, resBytes.length, "wrong-nonce", "192.168.1.10", 4));
+        byte[] garbage = "RANDOM_PACKET".getBytes();
+        assertEquals(null, DiscoveryProtocol.parseDiscoverRequest(garbage, garbage.length));
     }
 
     private Message roundTrip(Message original) throws Exception {

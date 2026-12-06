@@ -19,6 +19,8 @@ import com.cinema.shared.protocol.dto.LoginRequest;
 import com.cinema.shared.protocol.dto.PaymentInitResponse;
 import com.cinema.shared.protocol.dto.RegisterRequest;
 import com.cinema.shared.protocol.dto.ReleaseSeatRequest;
+import com.cinema.shared.protocol.dto.ResumeSessionRequest;
+import com.cinema.shared.protocol.dto.ResumeSessionResponse;
 import com.cinema.shared.protocol.dto.WelcomeEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,16 +34,22 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 
 /**
  * Luồng xử lý riêng cho từng kết nối Client qua TCP Socket.
- * Có hàng đợi gửi bất đồng bộ và luồng ghi riêng để Client chậm không làm nghẽn broadcast (TB-03).
+ * - Tách luồng ghi trên Virtual Thread với hàng đợi riêng (TB-03).
+ * - Tách xử lý lệnh nặng sang Virtual Thread để lệnh chậm không chặn PING (mục 2.7).
  */
 public class ClientHandler implements Runnable {
 
     private static final Logger log = LoggerFactory.getLogger(ClientHandler.class);
     private static final int MAX_OUTBOUND_QUEUE_SIZE = 128;
+    private static final int MAX_INFLIGHT_REQUESTS = 16;
+    public static final long DEFAULT_RECONNECT_GRACE_MILLIS = 30_000L;
 
     public interface BookingCommandDelegate {
         PaymentInitResponse initPayment(ConfirmBookingRequest request, String clientId) throws CinemaException;
@@ -53,27 +61,33 @@ public class ClientHandler implements Runnable {
         boolean cancelBooking(String bookingId, String clientId) throws CinemaException;
     }
 
-    private final String clientId;
+    private volatile String clientId;
     private final Socket socket;
     private final TicketManager ticketManager;
     private final ClientSessionRegistry sessionRegistry;
     private final BookingCommandDelegate bookingDelegate;
     private final AuthService authService;
     private final boolean requireAuthForBooking;
+    private final long reconnectGraceMillis;
     private final BlockingQueue<Message> outboundQueue = new LinkedBlockingQueue<>(MAX_OUTBOUND_QUEUE_SIZE);
+    private final Semaphore inflightPermits = new Semaphore(MAX_INFLIGHT_REQUESTS);
+    private final ExecutorService requestExecutor;
 
     private ObjectOutputStream oos;
     private ObjectInputStream ois;
     private Thread writerThread;
     private volatile User authenticatedUser;
+    private volatile String sessionToken;
     private volatile boolean active = true;
+    private volatile boolean gracefulDisconnect = false;
+    private volatile boolean superseded = false;
 
     public ClientHandler(Socket socket,
                          TicketManager ticketManager,
                          ClientSessionRegistry sessionRegistry,
                          BookingCommandDelegate bookingDelegate,
                          AuthService authService) {
-        this(socket, ticketManager, sessionRegistry, bookingDelegate, authService, false);
+        this(socket, ticketManager, sessionRegistry, bookingDelegate, authService, false, DEFAULT_RECONNECT_GRACE_MILLIS);
     }
 
     public ClientHandler(Socket socket,
@@ -82,6 +96,17 @@ public class ClientHandler implements Runnable {
                          BookingCommandDelegate bookingDelegate,
                          AuthService authService,
                          boolean requireAuthForBooking) {
+        this(socket, ticketManager, sessionRegistry, bookingDelegate, authService,
+                requireAuthForBooking, DEFAULT_RECONNECT_GRACE_MILLIS);
+    }
+
+    public ClientHandler(Socket socket,
+                         TicketManager ticketManager,
+                         ClientSessionRegistry sessionRegistry,
+                         BookingCommandDelegate bookingDelegate,
+                         AuthService authService,
+                         boolean requireAuthForBooking,
+                         long reconnectGraceMillis) {
         this.clientId = "CLI-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
         this.socket = socket;
         this.ticketManager = ticketManager;
@@ -89,6 +114,20 @@ public class ClientHandler implements Runnable {
         this.bookingDelegate = bookingDelegate;
         this.authService = authService;
         this.requireAuthForBooking = requireAuthForBooking;
+        this.reconnectGraceMillis = Math.max(0L, reconnectGraceMillis);
+        this.requestExecutor = Executors.newThreadPerTaskExecutor(
+                Thread.ofVirtual().name("client-worker-" + clientId + "-", 1).factory()
+        );
+    }
+
+    public void markSuperseded() {
+        this.superseded = true;
+    }
+
+    public void adoptResumedSession(String restoredClientId, User restoredUser, String restoredToken) {
+        this.clientId = restoredClientId;
+        this.authenticatedUser = restoredUser;
+        this.sessionToken = restoredToken;
     }
 
     public String getClientId() {
@@ -116,9 +155,9 @@ public class ClientHandler implements Runnable {
             this.ois = new ObjectInputStream(socket.getInputStream());
             this.ois.setObjectInputFilter(SerializationFilter.createProtocolFilter());
 
-            this.writerThread = new Thread(this::writeLoop, "client-writer-" + clientId);
-            this.writerThread.setDaemon(true);
-            this.writerThread.start();
+            this.writerThread = Thread.ofVirtual()
+                    .name("client-writer-" + clientId)
+                    .start(this::writeLoop);
 
             sessionRegistry.register(this);
 
@@ -134,12 +173,10 @@ public class ClientHandler implements Runnable {
                     continue;
                 }
                 if (request.getType() == MessageType.DISCONNECT) {
+                    this.gracefulDisconnect = true;
                     break;
                 }
-                Message response = processRequest(request);
-                if (response != null) {
-                    sendMessageSafely(response);
-                }
+                dispatchIncomingRequest(request);
             }
         } catch (SocketTimeoutException e) {
             log.info("[{}] Ngắt kết nối do quá thời gian chờ đọc (idle timeout).", clientId);
@@ -170,6 +207,46 @@ public class ClientHandler implements Runnable {
         }
     }
 
+    private void dispatchIncomingRequest(Message request) {
+        // Phản hồi PING, RESUME_SESSION hoặc lỗi thiếu MessageType ngay trên luồng đọc
+        // để giữ thứ tự khôi phục phiên và không bị trễ bởi lệnh chậm
+        if (request.getType() == MessageType.RESUME_SESSION) {
+            handleResumeSessionInline(request);
+            return;
+        }
+        if (request.getType() == null || request.getType() == MessageType.PING) {
+            Message immediate = processRequest(request);
+            if (immediate != null) {
+                sendMessageSafely(immediate);
+            }
+            return;
+        }
+
+        if (!inflightPermits.tryAcquire()) {
+            sendMessageSafely(Message.error(
+                    request.getRequestId(),
+                    request.getType(),
+                    ErrorCode.SERVER_ERROR,
+                    "Phiên kết nối đang xử lý quá nhiều yêu cầu đồng thời, vui lòng thử lại"
+            ));
+            return;
+        }
+
+        requestExecutor.execute(() -> {
+            try {
+                if (!active || socket.isClosed()) {
+                    return;
+                }
+                Message response = processRequest(request);
+                if (response != null) {
+                    sendMessageSafely(response);
+                }
+            } finally {
+                inflightPermits.release();
+            }
+        });
+    }
+
     private Message processRequest(Message request) {
         String requestId = request.getRequestId();
         MessageType type = request.getType();
@@ -186,8 +263,8 @@ public class ClientHandler implements Runnable {
                     RegisterRequest regReq = requirePayload(request, RegisterRequest.class);
                     User registered = authService.register(regReq);
                     this.authenticatedUser = registered;
-                    sessionRegistry.setAuthenticatedUser(clientId, registered);
-                    yield Message.ok(requestId, type, new AuthResponse(registered, clientId));
+                    this.sessionToken = sessionRegistry.issueSessionToken(this, registered);
+                    yield Message.ok(requestId, type, new AuthResponse(registered, clientId, sessionToken));
                 }
 
                 case LOGIN -> {
@@ -195,13 +272,14 @@ public class ClientHandler implements Runnable {
                     LoginRequest loginReq = requirePayload(request, LoginRequest.class);
                     User loggedIn = authService.login(loginReq, getRemoteIp());
                     this.authenticatedUser = loggedIn;
-                    sessionRegistry.setAuthenticatedUser(clientId, loggedIn);
-                    yield Message.ok(requestId, type, new AuthResponse(loggedIn, clientId));
+                    this.sessionToken = sessionRegistry.issueSessionToken(this, loggedIn);
+                    yield Message.ok(requestId, type, new AuthResponse(loggedIn, clientId, sessionToken));
                 }
 
                 case LOGOUT -> {
                     this.authenticatedUser = null;
-                    sessionRegistry.setAuthenticatedUser(clientId, null);
+                    this.sessionToken = null;
+                    sessionRegistry.invalidateSession(clientId);
                     yield Message.ok(requestId, type, true);
                 }
 
@@ -338,15 +416,65 @@ public class ClientHandler implements Runnable {
         }
     }
 
+    private void handleResumeSessionInline(Message request) {
+        String requestId = request.getRequestId();
+        try {
+            ResumeSessionRequest resumeReq = requirePayload(request, ResumeSessionRequest.class);
+            ClientSessionRegistry.ResumeResult resumed = sessionRegistry.resumeSession(
+                    resumeReq.getSessionToken(),
+                    this,
+                    resumeReq.getLastShowtimeId()
+            );
+
+            sendMessageSafely(Message.ok(
+                    requestId,
+                    MessageType.RESUME_SESSION,
+                    new ResumeSessionResponse(
+                            resumed.clientId(),
+                            resumed.sessionToken(),
+                            resumed.user(),
+                            resumed.viewingShowtimeId()
+                    )
+            ));
+
+            if (resumed.previousHandler() != null) {
+                resumed.previousHandler().closeQuietly();
+            }
+            for (Message bufferedPush : resumed.bufferedPushes()) {
+                sendMessageSafely(bufferedPush);
+            }
+        } catch (CinemaException ex) {
+            sendMessageSafely(Message.error(requestId, MessageType.RESUME_SESSION,
+                    ex.getErrorCode(), ex.getMessage(), ex.getAffectedSeatIds()));
+        } catch (ClassCastException ex) {
+            sendMessageSafely(Message.error(requestId, MessageType.RESUME_SESSION,
+                    ErrorCode.INVALID_REQUEST, "Sai kiểu dữ liệu payload cho lệnh RESUME_SESSION"));
+        } catch (Exception ex) {
+            log.error("[{}] Lỗi nội bộ khi xử lý RESUME_SESSION: {}", clientId, ex.getMessage());
+            sendMessageSafely(Message.error(requestId, MessageType.RESUME_SESSION,
+                    ErrorCode.SERVER_ERROR, "Không thể khôi phục phiên làm việc"));
+        }
+    }
+
     private void cleanup() {
         active = false;
-        authenticatedUser = null;
         outboundQueue.clear();
+        requestExecutor.shutdownNow();
         if (writerThread != null) {
             writerThread.interrupt();
         }
-        sessionRegistry.unregister(clientId);
-        ticketManager.releaseAllSeatsForClient(clientId);
+        if (!superseded) {
+            boolean retainedForGrace = sessionRegistry.detachOrUnregister(
+                    this,
+                    gracefulDisconnect,
+                    reconnectGraceMillis,
+                    ticketManager::releaseAllSeatsForClient
+            );
+            if (!retainedForGrace) {
+                ticketManager.releaseAllSeatsForClient(clientId);
+            }
+        }
+        authenticatedUser = null;
         try {
             if (ois != null) {
                 ois.close();

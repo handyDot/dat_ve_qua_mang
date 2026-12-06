@@ -10,8 +10,6 @@ import java.util.Set;
 public final class SerializationFilter {
 
     private static final int MAX_DEPTH = 20;
-    private static final long MAX_REFERENCES = 10_000L;
-    private static final long MAX_STREAM_BYTES = 2L * 1024L * 1024L; // 2 MB
     private static final long MAX_ARRAY_LENGTH = 10_000L;
 
     private static final Set<String> ALLOWED_JDK_CLASSES = Set.of(
@@ -50,10 +48,9 @@ public final class SerializationFilter {
 
     public static ObjectInputFilter createProtocolFilter() {
         return filterInfo -> {
-            if (filterInfo.depth() > MAX_DEPTH
-                    || filterInfo.references() > MAX_REFERENCES
-                    || filterInfo.streamBytes() > MAX_STREAM_BYTES
-                    || filterInfo.arrayLength() > MAX_ARRAY_LENGTH) {
+            // Không giới hạn streamBytes và references vì cả hai đều tích lũy suốt vòng đời kết nối
+            // (không reset khi oos.reset()). Giữ depth và arrayLength để chống đệ quy sâu và mảng khổng lồ.
+            if (filterInfo.depth() > MAX_DEPTH || filterInfo.arrayLength() > MAX_ARRAY_LENGTH) {
                 return ObjectInputFilter.Status.REJECTED;
             }
 

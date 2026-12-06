@@ -5,9 +5,12 @@ import com.cinema.server.service.TicketManager;
 import com.cinema.shared.enums.ErrorCode;
 import com.cinema.shared.enums.MessageType;
 import com.cinema.shared.protocol.Message;
+import com.cinema.shared.protocol.TlsContextFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.net.InetAddress;
@@ -17,15 +20,15 @@ import java.net.SocketException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Máy chủ TCP Socket đa luồng giới hạn kết nối tối đa theo thread pool và timeout đọc (TB-02).
+ * Máy chủ TCP/TLS Socket sử dụng Virtual Threads (Java 24), giới hạn kết nối tối đa qua Semaphore
+ * (TB-02, mục 2.6), hỗ trợ mã hóa TLS (mục 2.2) và giữ phiên chờ kết nối lại (mục 2.3).
  */
 public class SocketServer implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(SocketServer.class);
-    private static final int DEFAULT_TEST_MAX_CONNECTIONS = 200;
+    private static final int DEFAULT_TEST_MAX_CONNECTIONS = 300;
     private static final int DEFAULT_READ_TIMEOUT_MS = 60_000;
 
     private final String host;
@@ -37,6 +40,8 @@ public class SocketServer implements AutoCloseable {
     private final boolean requireAuthForBooking;
     private final int maxConnections;
     private final int clientReadTimeoutMillis;
+    private final long reconnectGraceMillis;
+    private final TlsContextFactory.TlsServerConfig tlsConfig;
     private final Semaphore connectionPermits;
     private final ExecutorService clientExecutor;
 
@@ -88,6 +93,23 @@ public class SocketServer implements AutoCloseable {
                         boolean requireAuthForBooking,
                         int maxConnections,
                         int clientReadTimeoutMillis) {
+        this(host, port, ticketManager, sessionRegistry, bookingDelegate, authService,
+                requireAuthForBooking, maxConnections, clientReadTimeoutMillis,
+                ClientHandler.DEFAULT_RECONNECT_GRACE_MILLIS,
+                TlsContextFactory.TlsServerConfig.disabled());
+    }
+
+    public SocketServer(String host,
+                        int port,
+                        TicketManager ticketManager,
+                        ClientSessionRegistry sessionRegistry,
+                        ClientHandler.BookingCommandDelegate bookingDelegate,
+                        AuthService authService,
+                        boolean requireAuthForBooking,
+                        int maxConnections,
+                        int clientReadTimeoutMillis,
+                        long reconnectGraceMillis,
+                        TlsContextFactory.TlsServerConfig tlsConfig) {
         this.host = host;
         this.port = port;
         this.ticketManager = ticketManager;
@@ -97,18 +119,17 @@ public class SocketServer implements AutoCloseable {
         this.requireAuthForBooking = requireAuthForBooking;
         this.maxConnections = Math.max(1, maxConnections);
         this.clientReadTimeoutMillis = Math.max(0, clientReadTimeoutMillis);
+        this.reconnectGraceMillis = Math.max(0L, reconnectGraceMillis);
+        this.tlsConfig = tlsConfig != null ? tlsConfig : TlsContextFactory.TlsServerConfig.disabled();
         this.connectionPermits = new Semaphore(this.maxConnections);
 
-        AtomicInteger threadCounter = new AtomicInteger(1);
-        this.clientExecutor = Executors.newFixedThreadPool(this.maxConnections, runnable -> {
-            Thread t = new Thread(runnable, "client-handler-" + threadCounter.getAndIncrement());
-            t.setDaemon(true);
-            return t;
-        });
+        this.clientExecutor = Executors.newThreadPerTaskExecutor(
+                Thread.ofVirtual().name("client-handler-", 1).factory()
+        );
     }
 
     /**
-     * Mở ServerSocket đồng bộ và khởi chạy luồng accept() ở nền.
+     * Mở ServerSocket (hoặc SSLServerSocket nếu bật TLS) và khởi chạy luồng accept() ở nền.
      * Sau khi hàm này trả về, getActualPort() luôn sẵn sàng nhận kết nối.
      */
     public synchronized void start() throws IOException {
@@ -116,13 +137,26 @@ public class SocketServer implements AutoCloseable {
             return;
         }
         InetAddress bindAddress = InetAddress.getByName(host);
-        this.serverSocket = new ServerSocket(port, 200, bindAddress);
+        if (tlsConfig.enabled()) {
+            SSLContext sslContext = TlsContextFactory.createServerSslContext(tlsConfig);
+            SSLServerSocket sslServerSocket = (SSLServerSocket) sslContext.getServerSocketFactory()
+                    .createServerSocket(port, 200, bindAddress);
+            TlsContextFactory.configureServerSocket(sslServerSocket);
+            this.serverSocket = sslServerSocket;
+        } else {
+            this.serverSocket = new ServerSocket(port, 200, bindAddress);
+        }
         this.running = true;
 
         this.acceptThread = new Thread(this::acceptLoop, "cinema-socket-acceptor");
         this.acceptThread.start();
-        log.info("Đang lắng nghe TCP tại {}:{} (maxConnections={}, readTimeout={}ms)",
-                host, getActualPort(), maxConnections, clientReadTimeoutMillis);
+        log.info("Đang lắng nghe {} tại {}:{} (maxConnections={}, readTimeout={}ms, reconnectGrace={}ms)",
+                tlsConfig.enabled() ? "TLS/TCP" : "TCP (không mã hóa)",
+                host, getActualPort(), maxConnections, clientReadTimeoutMillis, reconnectGraceMillis);
+    }
+
+    public boolean isTlsEnabled() {
+        return tlsConfig.enabled();
     }
 
     private void acceptLoop() {
@@ -139,7 +173,8 @@ public class SocketServer implements AutoCloseable {
                 }
 
                 ClientHandler handler = new ClientHandler(
-                        clientSocket, ticketManager, sessionRegistry, bookingDelegate, authService, requireAuthForBooking);
+                        clientSocket, ticketManager, sessionRegistry, bookingDelegate,
+                        authService, requireAuthForBooking, reconnectGraceMillis);
                 clientExecutor.submit(() -> {
                     try {
                         handler.run();
@@ -183,6 +218,9 @@ public class SocketServer implements AutoCloseable {
     @Override
     public synchronized void close() {
         running = false;
+        if (sessionRegistry != null) {
+            sessionRegistry.clearDetachedSessions();
+        }
         if (serverSocket != null && !serverSocket.isClosed()) {
             try {
                 serverSocket.close();

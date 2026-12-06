@@ -15,13 +15,19 @@ public class AuthResponse implements Serializable {
 
     private User user;
     private String sessionClientId;
+    private String sessionToken;
 
     public AuthResponse() {
     }
 
     public AuthResponse(User user, String sessionClientId) {
+        this(user, sessionClientId, null);
+    }
+
+    public AuthResponse(User user, String sessionClientId, String sessionToken) {
         this.user = user;
         this.sessionClientId = sessionClientId;
+        this.sessionToken = sessionToken;
     }
 
     public User getUser() {
@@ -38,5 +44,13 @@ public class AuthResponse implements Serializable {
 
     public void setSessionClientId(String sessionClientId) {
         this.sessionClientId = sessionClientId;
+    }
+
+    public String getSessionToken() {
+        return sessionToken;
+    }
+
+    public void setSessionToken(String sessionToken) {
+        this.sessionToken = sessionToken;
     }
 }

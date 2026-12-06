@@ -14,6 +14,10 @@ class AppConfigTest {
 
         assertEquals(8888, config.getServerPort());
         assertEquals(300, config.getSeatHoldDurationSeconds());
+        assertEquals(30, config.getSessionReconnectGraceSeconds());
+        assertTrue(config.isTlsEnabled());
+        assertTrue(config.isDiscoveryEnabled());
+        assertEquals(8889, config.getDiscoveryUdpPort());
         assertEquals("CinemaBookingDB", config.getDbName());
         assertTrue(config.getDbJdbcUrl().contains("databaseName=CinemaBookingDB"));
     }

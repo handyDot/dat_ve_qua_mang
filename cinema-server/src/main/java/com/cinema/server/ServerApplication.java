@@ -12,6 +12,7 @@ import com.cinema.server.integration.sms.SmsService;
 import com.cinema.server.integration.sms.TwilioSmsService;
 import com.cinema.server.network.ClientSessionRegistry;
 import com.cinema.server.network.SocketServer;
+import com.cinema.server.network.UdpDiscoveryServer;
 import com.cinema.server.repository.BookingRepository;
 import com.cinema.server.repository.MovieRepository;
 import com.cinema.server.repository.SeatRepository;
@@ -24,6 +25,7 @@ import com.cinema.server.service.PasswordHasher;
 import com.cinema.server.service.SeatHoldExpirationTask;
 import com.cinema.server.service.TicketManager;
 import com.cinema.shared.enums.PaymentMethod;
+import com.cinema.shared.util.ConsoleEncoding;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,6 +39,10 @@ import java.util.Map;
  * Email/SMS và TCP Socket Server.
  */
 public class ServerApplication {
+
+    static {
+        ConsoleEncoding.ensureUtf8();
+    }
 
     private static final Logger log = LoggerFactory.getLogger(ServerApplication.class);
 
@@ -102,6 +108,18 @@ public class ServerApplication {
                 log.info("Client ngắt kết nối: {} | Đang online: {}",
                         clientId, sessionRegistry.getOnlineCount());
             }
+
+            @Override
+            public void onSessionDetached(String clientId, long gracePeriodMillis) {
+                log.info("Client {} mất kết nối tạm thời, giữ phiên {}ms chờ tự kết nối lại.",
+                        clientId, gracePeriodMillis);
+            }
+
+            @Override
+            public void onSessionResumed(String clientId, String remoteAddress) {
+                log.info("Client {} đã khôi phục phiên từ {} | Đang online: {}",
+                        clientId, remoteAddress, sessionRegistry.getOnlineCount());
+            }
         });
         AuthService authService = new AuthService(userRepository, new PasswordHasher());
         TicketManager ticketManager = new TicketManager(
@@ -135,11 +153,25 @@ public class ServerApplication {
                 authService,
                 config.isRequireAuthForBooking(),
                 config.getServerThreadPoolSize(),
-                config.getClientReadTimeoutSeconds() * 1000);
+                config.getClientReadTimeoutSeconds() * 1000,
+                config.getSessionReconnectGraceSeconds() * 1000L,
+                config.getTlsServerConfig());
+        UdpDiscoveryServer discoveryServer = config.isDiscoveryEnabled()
+                ? new UdpDiscoveryServer(
+                        config.getServerHost(),
+                        config.getDiscoveryUdpPort(),
+                        config.getServerPort(),
+                        config.isTlsEnabled(),
+                        config.getDiscoveryServerName())
+                : null;
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             log.info("Đang dừng Cinema Server...");
+            if (discoveryServer != null) {
+                discoveryServer.close();
+            }
             socketServer.close();
+            sessionRegistry.close();
             callbackServer.close();
             expirationTask.close();
             notificationDispatcher.close();
@@ -151,10 +183,21 @@ public class ServerApplication {
             expirationTask.start();
             callbackServer.start();
             socketServer.start();
-            log.info("Hệ thống sẵn sàng phục vụ (Hold TTL = {}s).", config.getSeatHoldDurationSeconds());
+            if (discoveryServer != null) {
+                discoveryServer.start();
+            }
+            log.info("Hệ thống sẵn sàng phục vụ (Hold TTL = {}s, TLS = {}, Reconnect Grace = {}s, UDP Discovery = {}).",
+                    config.getSeatHoldDurationSeconds(),
+                    config.isTlsEnabled() ? "ON" : "OFF",
+                    config.getSessionReconnectGraceSeconds(),
+                    discoveryServer != null ? "UDP:" + discoveryServer.getActualPort() : "OFF");
         } catch (IOException e) {
             log.error("Lỗi khởi động dịch vụ mạng: {}", e.getMessage());
+            if (discoveryServer != null) {
+                discoveryServer.close();
+            }
             socketServer.close();
+            sessionRegistry.close();
             callbackServer.close();
             expirationTask.close();
             notificationDispatcher.close();

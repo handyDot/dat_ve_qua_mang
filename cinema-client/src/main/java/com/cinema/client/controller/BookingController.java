@@ -1,6 +1,8 @@
 package com.cinema.client.controller;
 
 import com.cinema.client.network.ServerConnection;
+import com.cinema.client.network.UdpServerDiscovery;
+import com.cinema.shared.enums.ErrorCode;
 import com.cinema.shared.enums.MessageType;
 import com.cinema.shared.enums.PaymentMethod;
 import com.cinema.shared.enums.SeatStatus;
@@ -9,6 +11,7 @@ import com.cinema.shared.model.Movie;
 import com.cinema.shared.model.Seat;
 import com.cinema.shared.model.Showtime;
 import com.cinema.shared.model.User;
+import com.cinema.shared.protocol.DiscoveryProtocol;
 import com.cinema.shared.protocol.Message;
 import com.cinema.shared.protocol.dto.AuthResponse;
 import com.cinema.shared.protocol.dto.BookingResultResponse;
@@ -19,11 +22,14 @@ import com.cinema.shared.protocol.dto.LoginRequest;
 import com.cinema.shared.protocol.dto.PaymentInitResponse;
 import com.cinema.shared.protocol.dto.RegisterRequest;
 import com.cinema.shared.protocol.dto.ReleaseSeatRequest;
+import com.cinema.shared.protocol.dto.ResumeSessionResponse;
 import com.cinema.shared.protocol.dto.SeatUpdateEvent;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -75,10 +81,50 @@ public class BookingController implements AutoCloseable {
 
             @Override
             public void onDisconnected(String reason) {
+                if (!connection.isAutoReconnectEnabled()) {
+                    stopCountdown();
+                    currentUser = null;
+                }
+                for (ClientEventListener listener : listeners) {
+                    listener.onDisconnected(reason);
+                }
+            }
+
+            @Override
+            public void onReconnecting(int attempt, int maxAttempts, long delayMillis) {
+                for (ClientEventListener listener : listeners) {
+                    listener.onReconnecting(attempt, maxAttempts, delayMillis);
+                }
+            }
+
+            @Override
+            public void onReconnected(ResumeSessionResponse resumedSession) {
+                if (resumedSession != null) {
+                    currentUser = resumedSession.getUser();
+                } else {
+                    stopCountdown();
+                    currentUser = null;
+                }
+                for (ClientEventListener listener : listeners) {
+                    listener.onReconnected(connection.getClientId(), currentUser);
+                }
+            }
+
+            @Override
+            public void onSessionExpired(String reason) {
                 stopCountdown();
                 currentUser = null;
                 for (ClientEventListener listener : listeners) {
-                    listener.onDisconnected(reason);
+                    listener.onSessionExpired(reason);
+                }
+            }
+
+            @Override
+            public void onReconnectFailed(String reason) {
+                stopCountdown();
+                currentUser = null;
+                for (ClientEventListener listener : listeners) {
+                    listener.onReconnectFailed(reason);
                 }
             }
         });
@@ -101,8 +147,36 @@ public class BookingController implements AutoCloseable {
         }
     }
 
+    public static List<DiscoveryProtocol.DiscoveredServer> discoverLanServers(
+            int udpPort, long timeoutMillis, boolean includeLoopback) throws CinemaException {
+        try {
+            return new UdpServerDiscovery().discoverServers(udpPort, timeoutMillis, includeLoopback);
+        } catch (IOException e) {
+            throw new CinemaException(ErrorCode.NETWORK_TIMEOUT,
+                    "Lỗi khi quét UDP LAN tìm Server: " + e.getMessage(), e);
+        }
+    }
+
+    public static Optional<DiscoveryProtocol.DiscoveredServer> discoverFirstLanServer(
+            int udpPort, long timeoutMillis, boolean includeLoopback) throws CinemaException {
+        try {
+            return new UdpServerDiscovery().discoverFirst(udpPort, timeoutMillis, includeLoopback);
+        } catch (IOException e) {
+            throw new CinemaException(ErrorCode.NETWORK_TIMEOUT,
+                    "Lỗi khi quét UDP LAN tìm Server: " + e.getMessage(), e);
+        }
+    }
+
     public boolean isConnected() {
         return connection.isConnected();
+    }
+
+    public String getSessionToken() {
+        return connection.getSessionToken();
+    }
+
+    public boolean isTlsEnabled() {
+        return connection.isTlsEnabled();
     }
 
     public String getClientId() {

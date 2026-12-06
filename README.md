@@ -11,15 +11,16 @@ Dự án được chia thành 3 module Maven trong [pom.xml](pom.xml):
 ### 1.1. Module `cinema-shared` (`com.cinema.shared`)
 Chứa toàn bộ hợp đồng giao tiếp và thực thể dữ liệu dùng chung (`implements Serializable`, `serialVersionUID = 1L`, không phụ thuộc thư viện ngoài):
 * **`enums/`**:
-  * `MessageType`: `REGISTER`, `LOGIN`, `LOGOUT`, `GET_MOVIES`, `GET_SHOWTIMES`, `GET_SEATS`, `HOLD_SEATS`, `RELEASE_SEATS`, `INIT_PAYMENT`, `CONFIRM_PAYMENT`, `CHECK_PAYMENT_STATUS`, `CANCEL_BOOKING`, `WELCOME`, `SEAT_UPDATED`, `BOOKING_COMPLETED`, `PING`, `PONG`, `DISCONNECT`.
+  * `MessageType`: `REGISTER`, `LOGIN`, `LOGOUT`, `RESUME_SESSION`, `GET_MOVIES`, `GET_SHOWTIMES`, `GET_SEATS`, `HOLD_SEATS`, `RELEASE_SEATS`, `INIT_PAYMENT`, `CONFIRM_PAYMENT`, `CHECK_PAYMENT_STATUS`, `CANCEL_BOOKING`, `WELCOME`, `SEAT_UPDATED`, `BOOKING_COMPLETED`, `PING`, `PONG`, `DISCONNECT`.
   * `SeatStatus`: `AVAILABLE`, `HOLDING`, `BOOKED`.
   * `SeatType`: `STANDARD` (x1.0), `VIP` (x1.25), `COUPLE` (x2.0).
   * `BookingStatus`: `PENDING_PAYMENT`, `PAID`, `PAID_EXPIRED`, `CANCELLED`, `EXPIRED`, `FAILED`.
   * `PaymentMethod`: `VNPAY`, `MOMO`, `MOCK`.
-  * `ErrorCode`: mã lỗi chuẩn hóa (`TICKET_SOLD_OUT`, `SEAT_HOLD_EXPIRED`, `AUTH_FAILED`, `EMAIL_ALREADY_EXISTS`, `UNAUTHORIZED`, `NETWORK_TIMEOUT`, ...).
+  * `ErrorCode`: mã lỗi chuẩn hóa (`TICKET_SOLD_OUT`, `SEAT_HOLD_EXPIRED`, `AUTH_FAILED`, `EMAIL_ALREADY_EXISTS`, `UNAUTHORIZED`, `SESSION_EXPIRED`, `NETWORK_TIMEOUT`, ...).
 * **`exception/`**: `CinemaException` (gốc), `TicketSoldOutException`, `SeatHoldExpiredException`, `AuthException`, `InvalidBookingException`, `NetworkTimeoutException`.
 * **`model/`**: `User` (có `normalizeEmail`), `Movie`, `CinemaRoom`, `Showtime`, `Seat` (có copy constructor tạo snapshot an toàn), `Ticket`.
-* **`protocol/` & `protocol/dto/`**: `Message`, `SerializationFilter` (`ObjectInputFilter` whitelist chống Deserialization gadget chain) + các DTO `WelcomeEvent`, `LoginRequest`, `RegisterRequest`, `AuthResponse`, `HoldSeatRequest`, `HoldSeatResponse`, `ReleaseSeatRequest`, `ConfirmBookingRequest`, `PaymentInitResponse`, `BookingResultResponse`, `SeatUpdateEvent`, `ServerStatsSnapshot`.
+* **`protocol/` & `protocol/dto/`**: `Message`, `TlsContextFactory` (khởi tạo `SSLContext` PKCS12 cho TLSv1.3/TLSv1.2), `DiscoveryProtocol` (khuôn dạng gói UDP `CINEMA_DISCOVER_V1` / `CINEMA_SERVER_V1` tìm server trong LAN), `SerializationFilter` (`ObjectInputFilter` whitelist chống Deserialization gadget chain, giới hạn depth/arrayLength theo gói) + các DTO `WelcomeEvent`, `LoginRequest`, `RegisterRequest`, `AuthResponse` (kèm `sessionToken`), `ResumeSessionRequest`, `ResumeSessionResponse`, `HoldSeatRequest`, `HoldSeatResponse`, `ReleaseSeatRequest`, `ConfirmBookingRequest`, `PaymentInitResponse`, `BookingResultResponse`, `SeatUpdateEvent`, `ServerStatsSnapshot`.
+* **`util/`**: `ConsoleEncoding` (chuẩn hóa `System.out`/`System.err` sang UTF-8 trên Windows).
 * **Test**: `MessageSerializationTest`.
 
 ### 1.2. Module `cinema-server` (`com.cinema.server`)
@@ -31,9 +32,10 @@ Chứa toàn bộ hợp đồng giao tiếp và thực thể dữ liệu dùng c
 * **Tầng Truy vấn SQL Server (`repository/`)**:
   * `UserRepository`, `MovieRepository`, `ShowtimeRepository` (có `existsById`), `SeatRepository` (cập nhật giữ ghế *All-or-Nothing* trong Transaction, sắp xếp mã ghế chống deadlock DB, đếm ghế đang giữ, gia hạn giữ ghế, thu hồi theo từng suất chiếu), `BookingRepository` (lưu đơn `SeatIds` + `HeldByClientId` để khôi phục khi restart, xuất vé + QR content, `PAID_EXPIRED`, thống kê doanh thu).
 * **Lõi Mạng & Đồng bộ (`network/`, `service/`)**:
-  * `SocketServer`: mở `ServerSocket` (port `8888`), giới hạn kết nối theo `FixedThreadPool` + `Semaphore`, đặt `setSoTimeout` đọc socket.
-  * `ClientHandler`: luồng phục vụ riêng từng Client (`ObjectOutputStream` trước `ObjectInputStream`, `ObjectInputFilter`, hàng đợi `BlockingQueue` + `writerThread` riêng chống slow client, tự nhả ghế khi mất kết nối/timeout, ẩn chi tiết lỗi nội bộ).
-  * `ClientSessionRegistry`: quản lý phiên online, suất chiếu đang xem và broadcast Server Push (`SEAT_UPDATED`, `BOOKING_COMPLETED`).
+  * `SocketServer`: mở `SSLServerSocket` (TLSv1.3/TLSv1.2, port `8888`) hoặc `ServerSocket` theo cấu hình `server.tls.enabled`, chạy trên **Virtual Threads** (Java 24) kết hợp giới hạn kết nối tối đa qua `Semaphore` (mặc định `200`), đặt `setSoTimeout` đọc socket.
+  * `UdpDiscoveryServer`: lắng nghe UDP Broadcast ở cổng `8889` (`DatagramSocket` trên Virtual Thread) và phản hồi cổng TCP + trạng thái TLS cho Client trong cùng mạng LAN (mục 3.5).
+  * `ClientHandler`: luồng phục vụ riêng từng Client (`ObjectOutputStream` trước `ObjectInputStream`, `ObjectInputFilter`, tách xử lý lệnh nặng sang Virtual Thread để không chặn `PING`, xử lý `RESUME_SESSION` khôi phục phiên từ token, hàng đợi `BlockingQueue` + `writerThread` Virtual Thread chống slow client, ẩn chi tiết lỗi nội bộ).
+  * `ClientSessionRegistry`: quản lý phiên online, cấp Session Token khi `LOGIN`/`REGISTER`, giữ phiên tạm thời trong **Grace Period** (`30s`) khi mất kết nối đột ngột (kèm hàng đợi đệm `BOOKING_COMPLETED`), suất chiếu đang xem và broadcast Server Push (`SEAT_UPDATED`, `BOOKING_COMPLETED`).
   * `TicketManager`: kiểm tra tồn tại suất chiếu & giới hạn số ghế giữ tối đa (`maxSeatsPerHold`), khóa `synchronized` riêng theo từng `showtimeId`, sau đó mới broadcast ngoài khóa.
   * `SeatHoldExpirationTask`: luồng định kỳ (mỗi 5s) thu hồi ghế `HOLDING` quá hạn TTL theo từng suất chiếu độc lập.
   * `PasswordHasher` & `AuthService`: băm/kiểm tra mật khẩu chuẩn `PBKDF2WithHmacSHA256`, rate-limit đăng nhập sai theo email & IP, chặn đăng ký đè email cũ.
@@ -43,17 +45,19 @@ Chứa toàn bộ hợp đồng giao tiếp và thực thể dữ liệu dùng c
   * `payment/`: `PaymentGateway`, `MockPaymentGateway`, `VnPayGateway` (HMAC-SHA512 constant-time `MessageDigest.isEqual` + `querydr` qua `HttpClient`), `MoMoGateway` (HMAC-SHA256 constant-time + REST POST), `PaymentCallbackServer` (`HttpServer` nhúng cổng `8080`, có `/api/payment/vnpay-ipn`, escape HTML chống XSS & security headers).
   * `mail/`: `QrCodeGenerator` (ZXing PNG), `EmailService` (Jakarta Mail SMTP TLS gửi hóa đơn HTML kèm ảnh QR inline).
   * `sms/`: `SmsService`, `TwilioSmsService` (Twilio REST API qua `HttpClient`, tự fallback ghi log nếu chưa cấu hình).
-* **Tests**: `AppConfigTest`, `ConcurrencyBookingLoadTest` (100 luồng TCP đồng thời tranh 1 ghế, đặt chéo, ngắt kết nối, hết hạn TTL), `CoreAuthAndBookingFlowTest`, `PaymentAndNotificationIntegrationTest`, `CriticalSecurityFixesTest` (NT-01..04), `HighSeverityFixesTest` (C-01..07), `MediumSeverityFixesTest` (TB-01..06), `LowSeverityFixesTest` (T-01..04).
+* **Tests**: `AppConfigTest`, `ConcurrencyBookingLoadTest` (100 luồng TCP đồng thời tranh 1 ghế, đặt chéo, ngắt kết nối, hết hạn TTL), `CoreAuthAndBookingFlowTest`, `PaymentAndNotificationIntegrationTest`, `CriticalSecurityFixesTest` (NT-01..04), `HighSeverityFixesTest` (C-01..07), `MediumSeverityFixesTest` (TB-01..06), `LowSeverityFixesTest` (T-01..04), `NetworkStabilityImprovementsTest` (stream > 3 MB, 220 Virtual Thread connections, non-blocking `PING`), `TlsAndSessionReconnectTest` (mã hóa TLS, từ chối plaintext, Session Token, Grace Period, `RESUME_SESSION` & UDP LAN Discovery).
 
 ### 1.3. Module `cinema-client` (`com.cinema.client`)
+* **`config/`**: `ClientConfig` nạp `client.properties` (cấu hình UDP Discovery, TLS truststore, Heartbeat và Exponential Backoff Reconnect).
 * **`network/`**:
-  * `ServerConnection`: kết nối TCP Socket, chờ gói `WELCOME`, gửi lệnh có timeout, dịch `ErrorCode` thành `CinemaException` chuẩn hóa.
+  * `UdpServerDiscovery`: quét tìm Cinema Server trong mạng LAN (qua địa chỉ broadcast từng card mạng, `255.255.255.255` và loopback) bằng gói UDP kèm `nonce` chống nhầm gói tin.
+  * `ServerConnection`: kết nối `SSLSocket`/TCP Socket, chờ gói `WELCOME`, gửi lệnh có timeout, dịch `ErrorCode` thành `CinemaException` chuẩn hóa, tự động kết nối lại với độ trễ tăng dần (`ReconnectConfig`: 1s, 2s, 4s...) và gửi `RESUME_SESSION`.
   * `ServerListenerThread`: luồng đọc nền tách gói Push (`WELCOME`, `SEAT_UPDATED`, `BOOKING_COMPLETED`) khỏi phản hồi Request-Response.
   * `RequestCallbackRegistry`: ghép cặp `requestId` ↔ `CompletableFuture<Message>`.
 * **`controller/`**:
   * `BookingController`: quản lý trạng thái đăng nhập, tra cứu phim/suất/ghế, giữ ghế + đồng hồ đếm ngược TTL, thanh toán, nhận diện ghế do chính mình giữ (`isMyHeldSeat`).
   * `ClientEventListener`: interface sự kiện sẵn sàng gắn vào GUI.
-* **`ClientApplication`**: bản console kiểm chứng kết nối trực tiếp Client ↔ Server ↔ SQL Server.
+* **`ClientApplication`**: ứng dụng console tương tác phục vụ demo trực tiếp (tự dò Server UDP LAN, kết nối TLS, đăng ký/đăng nhập, xem sơ đồ ghế, giữ/nhả ghế realtime, thanh toán MOCK/VNPay/MoMo, quan sát Heartbeat & Auto-Reconnect) trước khi thay thế bằng giao diện Swing.
 * **Test**: `ClientNetworkControllerTest`.
 
 ### 1.4. Phần chưa dựng (Giai đoạn tiếp theo)
@@ -198,20 +202,21 @@ sequenceDiagram
 
 ## 3. Cơ chế Luồng hoạt động Chi tiết
 
-1. **Khởi tạo Kết nối, Bảo mật Stream & Heartbeat:**
+1. **Khởi tạo Kết nối TLS, Bảo mật Stream & Heartbeat:**
+   * Đường truyền Client ↔ Server mặc định mã hóa bằng **TLS (`SSLServerSocket` / `SSLSocket`, TLSv1.3/TLSv1.2)** sử dụng keystore/truststore PKCS12 trong `certs/` (có script [generate-tls-certs.ps1](scripts/generate-tls-certs.ps1) tạo chứng chỉ bằng `keytool`).
    * Cả `ClientHandler` (Server) và `ServerConnection` (Client) đều tạo `ObjectOutputStream` và gọi `flush()` **trước** khi tạo `ObjectInputStream`, sau đó gắn `ObjectInputFilter` (`SerializationFilter`) để chặn Deserialization gadget chain.
    * Mọi lệnh gửi `Message` đều đi qua hàng đợi riêng từng Client + `writerThread` (non-blocking khi broadcast) và gọi `oos.reset()` trước `oos.writeObject(...)`.
-   * Phía Server đặt `setSoTimeout` đọc socket (60s) và giới hạn số kết nối theo `server.thread.pool.size`; phía Client gửi heartbeat `PING` mỗi 20s để giữ kết nối sống.
+   * Phía Server đặt `setSoTimeout` đọc socket (60s) và giới hạn số kết nối theo `server.thread.pool.size` (`200`); phía Client gửi heartbeat `PING` mỗi 20s và tự động ngắt/kích hoạt kết nối lại nếu thất bại 2 lần liên tiếp (phát hiện half-open connection).
    * Ngay khi kết nối xong, Server đẩy gói `WELCOME` chứa `clientId` (`CLI-XXXXXXXX`), giúp Client dùng `BookingController.isMyHeldSeat(seat)` phân biệt ghế do chính mình giữ với ghế của người khác.
 2. **Xử lý Đa luồng & Ghép Request–Response bất đồng bộ:**
-   * Phía Server, mỗi Client có `ClientHandler` (trong `FixedThreadPool` giới hạn bởi `Semaphore`) + `writerThread` riêng.
+   * Phía Server, mỗi Client chạy trên **Virtual Threads** (Java 24) với luồng đọc tách riêng khỏi worker pool xử lý lệnh nặng (như gọi HTTP VNPay/MoMo) và `writerThread` riêng ghi vào socket, giúp `PING` luôn phản hồi tức thì.
    * Phía Client, `ServerListenerThread` đọc liên tục luồng dữ liệu từ Server: gói Push (`WELCOME`, `SEAT_UPDATED`, `BOOKING_COMPLETED`) được chuyển tới `ClientEventListener`, còn gói Response có `requestId` được khớp với `CompletableFuture` trong `RequestCallbackRegistry`.
 3. **Khắc phục Tranh chấp (Race Condition) khi Đặt vé 2 bước:**
    * **Bước 1 (`HOLD_SEATS`):** `TicketManager` khóa `synchronized` riêng theo từng `showtimeId` (suất chiếu khác nhau không chặn nhau). `SeatRepository` sắp xếp `seatIds` trước khi cập nhật trong SQL Transaction theo nguyên tắc *All-or-Nothing* (`WHERE Status = 'AVAILABLE'`). Nếu 1 ghế bị người khác nhanh tay hơn, toàn bộ giao dịch rollback và ném `TicketSoldOutException`.
    * **Bước 2 (`INIT_PAYMENT` → `CONFIRM_PAYMENT` / Callback):** `BookingService` kiểm tra ghế vẫn đang `HOLDING` bởi đúng `clientId` và chưa quá hạn, tạo đơn `PENDING_PAYMENT`, sau đó chốt `BOOKED` dưới khóa `showtimeLock` rồi phát sóng `SEAT_UPDATED` ra ngoài khóa.
-4. **Tự động Thu hồi Ghế (`TTL` & Rớt mạng):**
+4. **Tự động Thu hồi Ghế (`TTL` & Rớt mạng / Khôi phục phiên):**
    * `SeatHoldExpirationTask` chạy định kỳ mỗi 5 giây quét `HoldExpiresAt <= now` để trả ghế về `AVAILABLE`, chuyển đơn `PENDING_PAYMENT` tương ứng sang `EXPIRED` và broadcast cho các Client đang xem.
-   * Khi Client tắt app đột ngột (`EOFException`/`SocketException`), `ClientHandler.cleanup()` tự động hủy đăng ký phiên và nhả toàn bộ ghế Client đó đang giữ.
+   * Khi Client đóng kết nối có chủ đích (`DISCONNECT`/`LOGOUT`) hoặc chưa đăng nhập, `ClientHandler.cleanup()` hủy phiên và nhả toàn bộ ghế ngay lập tức. Nếu đã đăng nhập (`Session Token`) và bị rớt mạng đột ngột, Server giữ phiên và ghế trong **Grace Period** (`30s`); Client tự động kết nối lại theo **Exponential Backoff** (`1s → 2s → 4s...`) và gửi `RESUME_SESSION` để tiếp tục giao dịch không mất ghế. Nếu hết Grace Period mà Client chưa quay lại, Server tự động giải phóng ghế.
 5. **Tách Bất đồng bộ Thanh toán ngoài, Email QR & SMS:**
    * `PaymentCallbackServer` lắng nghe cổng `8080` để nhận ReturnURL/IPN từ VNPay/MoMo hoặc Mock URL.
    * Sau khi DB đã commit vé thành công, `NotificationDispatcher` đẩy tác vụ sinh QR (`ZXing`), gửi email (`Jakarta Mail`) và SMS (`Twilio`) sang thread pool riêng để không làm chậm phản hồi TCP.
@@ -239,8 +244,10 @@ sequenceDiagram
 ## 5. Hướng dẫn Chạy Nhanh
 1. Chạy script [cinema_booking_db.sql](cinema-server/src/main/resources/db/cinema_booking_db.sql) trên SQL Server (`localhost:1433`).
 2. Copy [.env.example](.env.example) thành `.env` (ở thư mục gốc hoặc `cinema-server/.env`) và điền `DB_USERNAME`, `DB_PASSWORD` (và thông tin SMTP/VNPay/MoMo/Twilio nếu dùng).
-3. Chạy kiểm thử toàn bộ project:
+3. Chạy kiểm thử toàn bộ project (trên PowerShell nên đặt UTF-8 để hiển thị tiếng Việt có dấu):
    ```powershell
+   chcp 65001; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
    mvn test
    ```
-4. Chạy `ServerApplication` trước, sau đó chạy `ClientApplication` để kiểm tra kết nối trực tiếp Client ↔ Server ↔ SQL Server.
+4. Chạy `ServerApplication` trước, sau đó chạy `ClientApplication` (không cần truyền IP nếu cùng mạng LAN/cùng máy — Client tự quét UDP cổng `8889` để lấy IP/cổng/TLS của Server, hoặc truyền `<host> <port>` để chỉ định tay).
+   * *(Lưu ý khi demo 2 máy qua Wi-Fi/LAN)*: mở phép thông cổng **TCP `8888`** và **UDP `8889`** trên Windows Defender Firewall của máy chạy Server; nếu bật `verify.hostname=true`, chạy lại [generate-tls-certs.ps1](scripts/generate-tls-certs.ps1) với `-HostIp <IP_LAN_MAY_SERVER>`.

@@ -1,5 +1,7 @@
 package com.cinema.server.config;
 
+import com.cinema.shared.protocol.DiscoveryProtocol;
+import com.cinema.shared.protocol.TlsContextFactory;
 import io.github.cdimascio.dotenv.Dotenv;
 
 import java.io.IOException;
@@ -104,11 +106,60 @@ public class AppConfig {
     }
 
     public int getServerThreadPoolSize() {
-        return getIntProperty("server.thread.pool.size", 50);
+        return getIntProperty("server.thread.pool.size", 200);
     }
 
     public int getClientReadTimeoutSeconds() {
         return getIntProperty("server.client.read.timeout.seconds", 60);
+    }
+
+    public int getSessionReconnectGraceSeconds() {
+        return getIntProperty("server.session.reconnect.grace.seconds", 30);
+    }
+
+    // --- UDP LAN Discovery (3.5) ---
+
+    public boolean isDiscoveryEnabled() {
+        return getBoolProperty("server.discovery.enabled", true);
+    }
+
+    public int getDiscoveryUdpPort() {
+        return getIntProperty("server.discovery.udp.port", DiscoveryProtocol.DEFAULT_DISCOVERY_PORT);
+    }
+
+    public String getDiscoveryServerName() {
+        return getProperty("server.discovery.name", "Cinema Booking Server");
+    }
+
+    // --- TLS Socket Security (2.2) ---
+
+    public boolean isTlsEnabled() {
+        String envOverride = getSecret("TLS_ENABLED", "");
+        if (!envOverride.isBlank()) {
+            return Boolean.parseBoolean(envOverride);
+        }
+        return getBoolProperty("server.tls.enabled", false);
+    }
+
+    public String getTlsKeystorePath() {
+        return getSecret("TLS_KEYSTORE_PATH", getProperty("server.tls.keystore.path", "certs/cinema-server.p12"));
+    }
+
+    public String getTlsKeystorePassword() {
+        return getSecret("TLS_KEYSTORE_PASSWORD", getProperty("server.tls.keystore.password", ""));
+    }
+
+    public String getTlsKeystoreType() {
+        return getProperty("server.tls.keystore.type", "PKCS12");
+    }
+
+    public TlsContextFactory.TlsServerConfig getTlsServerConfig() {
+        return new TlsContextFactory.TlsServerConfig(
+                isTlsEnabled(),
+                getTlsKeystorePath(),
+                getTlsKeystorePassword(),
+                getTlsKeystoreType()
+        );
     }
 
     // --- Seat Hold TTL ---
