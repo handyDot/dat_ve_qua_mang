@@ -57,12 +57,14 @@ Chứa toàn bộ hợp đồng giao tiếp và thực thể dữ liệu dùng c
 * **`controller/`**:
   * `BookingController`: quản lý trạng thái đăng nhập, tra cứu phim/suất/ghế, giữ ghế + đồng hồ đếm ngược TTL, thanh toán, nhận diện ghế do chính mình giữ (`isMyHeldSeat`).
   * `ClientEventListener`: interface sự kiện sẵn sàng gắn vào GUI.
-* **`ClientApplication`**: ứng dụng console tương tác phục vụ demo trực tiếp (tự dò Server UDP LAN, kết nối TLS, đăng ký/đăng nhập, xem sơ đồ ghế, giữ/nhả ghế realtime, thanh toán MOCK/VNPay/MoMo, quan sát Heartbeat & Auto-Reconnect) trước khi thay thế bằng giao diện Swing.
+* **`ui/` (`theme/`, `components/`, `panels/`, `dialogs/`, `CinemaClientFrame`)**: giao diện Swing + FlatLaf (*Cinematic Dark Theater* theo `design-system/cinema-ticket-booking/MASTER.md`), bọc toàn bộ push mạng qua `SwingUtilities.invokeLater(...)` (mục 2.10), xử lý mạng bằng `SwingWorker`, hiển thị sơ đồ ghế realtime + đồng hồ TTL + ảnh mã QR ZXing.
+* **`ClientGuiApplication`**: điểm khởi chạy giao diện đồ họa Swing của Client (mục 3.1).
+* **`ClientApplication`**: ứng dụng console tương tác phục vụ kiểm thử dòng lệnh.
+* **`LiveDemoScript`**: kịch bản kiểm thử E2E tự động mục 1..10 với 2 Client thật.
 * **Test**: `ClientNetworkControllerTest`.
 
 ### 1.4. Phần chưa dựng (Giai đoạn tiếp theo)
-* Giao diện người dùng Client GUI (`cinema-client/ui`: Swing + FlatLaf).
-* Giao diện quản trị Server Dashboard (`cinema-server/ui`: theo dõi phòng vé, Client online, doanh thu thời gian thực).
+* Giao diện quản trị Server Dashboard (`cinema-server/ui`: theo dõi phòng vé, Client online, doanh thu thời gian thực — mục 3.7).
 
 ---
 
@@ -249,5 +251,5 @@ sequenceDiagram
    chcp 65001; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
    mvn test
    ```
-4. Chạy `ServerApplication` trước, sau đó chạy `ClientApplication` (không cần truyền IP nếu cùng mạng LAN/cùng máy — Client tự quét UDP cổng `8889` để lấy IP/cổng/TLS của Server, hoặc truyền `<host> <port>` để chỉ định tay).
+4. Chạy `ServerApplication` trước, sau đó chạy **`ClientGuiApplication`** (giao diện Swing + FlatLaf) hoặc `ClientApplication` (console tương tác). Không cần truyền IP nếu cùng mạng LAN/cùng máy — Client tự quét UDP cổng `8889` để lấy IP/cổng/TLS của Server.
    * *(Lưu ý khi demo 2 máy qua Wi-Fi/LAN)*: mở phép thông cổng **TCP `8888`** và **UDP `8889`** trên Windows Defender Firewall của máy chạy Server; nếu bật `verify.hostname=true`, chạy lại [generate-tls-certs.ps1](scripts/generate-tls-certs.ps1) với `-HostIp <IP_LAN_MAY_SERVER>`.

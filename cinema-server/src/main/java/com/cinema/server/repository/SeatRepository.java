@@ -11,7 +11,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -21,6 +23,25 @@ import java.util.Map;
  * Thao tác dữ liệu ghế ngồi theo suất chiếu và cập nhật trạng thái an toàn ở tầng SQL Server.
  */
 public class SeatRepository {
+
+    public record ShowtimeSeatStats(
+            String showtimeId,
+            String movieTitle,
+            String roomName,
+            LocalDateTime startTime,
+            int availableCount,
+            int holdingCount,
+            int bookedCount
+    ) {
+        public int totalSeats() {
+            return availableCount + holdingCount + bookedCount;
+        }
+
+        public int occupancyPercent() {
+            int total = totalSeats();
+            return total <= 0 ? 0 : (int) Math.round((bookedCount * 100.0) / total);
+        }
+    }
 
     private static final String SELECT_SEATS_SQL = """
             SELECT ShowtimeId, SeatId, RowLabel, RowIndex, ColIndex,
@@ -499,6 +520,48 @@ public class SeatRepository {
             }
         }
         return result;
+    }
+
+    /**
+     * Thống kê tổng hợp trạng thái ghế theo từng suất chiếu phục vụ Server Dashboard.
+     */
+    public List<ShowtimeSeatStats> getShowtimeSeatStats() throws SQLException {
+        if (db == null) {
+            return List.of();
+        }
+        String sql = """
+                SELECT s.ShowtimeId,
+                       m.Title AS MovieTitle,
+                       r.RoomName,
+                       s.StartTime,
+                       SUM(CASE WHEN ss.Status = 'AVAILABLE' THEN 1 ELSE 0 END) AS AvailableCount,
+                       SUM(CASE WHEN ss.Status = 'HOLDING' THEN 1 ELSE 0 END) AS HoldingCount,
+                       SUM(CASE WHEN ss.Status = 'BOOKED' THEN 1 ELSE 0 END) AS BookedCount
+                FROM dbo.Showtimes s
+                JOIN dbo.Movies m ON s.MovieId = m.MovieId
+                JOIN dbo.CinemaRooms r ON s.RoomId = r.RoomId
+                LEFT JOIN dbo.ShowtimeSeats ss ON s.ShowtimeId = ss.ShowtimeId
+                GROUP BY s.ShowtimeId, m.Title, r.RoomName, s.StartTime
+                ORDER BY s.StartTime ASC
+                """;
+        List<ShowtimeSeatStats> stats = new ArrayList<>();
+        try (Connection conn = db.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                Timestamp startTs = rs.getTimestamp("StartTime");
+                stats.add(new ShowtimeSeatStats(
+                        rs.getString("ShowtimeId"),
+                        rs.getString("MovieTitle"),
+                        rs.getString("RoomName"),
+                        startTs != null ? startTs.toLocalDateTime() : null,
+                        rs.getInt("AvailableCount"),
+                        rs.getInt("HoldingCount"),
+                        rs.getInt("BookedCount")
+                ));
+            }
+        }
+        return stats;
     }
 
     static Seat mapRow(ResultSet rs) throws SQLException {

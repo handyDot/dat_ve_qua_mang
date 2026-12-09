@@ -376,6 +376,9 @@ public class BookingRepository {
     }
 
     public ServerStatsSnapshot getServerStats(int onlineClients) throws SQLException {
+        if (db == null) {
+            return new ServerStatsSnapshot(onlineClients, 0L, BigDecimal.ZERO);
+        }
         String sql = """
                 SELECT COUNT(*) AS TotalTickets,
                        COALESCE(SUM(FinalPrice), 0) AS TotalRevenue

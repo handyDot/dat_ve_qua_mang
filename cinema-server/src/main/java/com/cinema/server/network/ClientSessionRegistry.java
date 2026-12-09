@@ -40,6 +40,15 @@ public class ClientSessionRegistry implements AutoCloseable {
         default void onSeatsBroadcasted(String showtimeId, List<Seat> updatedSeats) {}
     }
 
+    public record ClientSessionInfo(
+            String clientId,
+            String remoteAddress,
+            String userEmail,
+            String viewingShowtimeId,
+            boolean detached
+    ) {
+    }
+
     public record ResumeResult(
             String clientId,
             String sessionToken,
@@ -86,6 +95,12 @@ public class ClientSessionRegistry implements AutoCloseable {
     public void addListener(SessionListener listener) {
         if (listener != null) {
             listeners.add(listener);
+        }
+    }
+
+    public void removeListener(SessionListener listener) {
+        if (listener != null) {
+            listeners.remove(listener);
         }
     }
 
@@ -334,6 +349,49 @@ public class ClientSessionRegistry implements AutoCloseable {
                 bufferedPushes,
                 previousHandler
         );
+    }
+
+    public List<ClientSessionInfo> getActiveSessionsSnapshot() {
+        List<ClientSessionInfo> result = new ArrayList<>();
+        synchronized (sessionStateLock) {
+            for (Map.Entry<String, ClientHandler> entry : sessions.entrySet()) {
+                String clientId = entry.getKey();
+                ClientHandler handler = entry.getValue();
+                User user = authenticatedUsers.get(clientId);
+                if (user == null) {
+                    SessionRecord rec = recordsByClientId.get(clientId);
+                    if (rec != null) {
+                        user = rec.user;
+                    }
+                }
+                String email = user != null ? user.getEmail() : null;
+                String viewing = viewingShowtimeByClient.get(clientId);
+                result.add(new ClientSessionInfo(
+                        clientId,
+                        handler.getRemoteAddress(),
+                        email,
+                        viewing,
+                        false
+                ));
+            }
+            for (SessionRecord rec : recordsByClientId.values()) {
+                if (!rec.expired && rec.activeHandler == null) {
+                    String email = rec.user != null ? rec.user.getEmail() : null;
+                    result.add(new ClientSessionInfo(
+                            rec.clientId,
+                            "(Chờ kết nối lại)",
+                            email,
+                            rec.viewingShowtimeId,
+                            true
+                    ));
+                }
+            }
+        }
+        result.sort((a, b) -> {
+            int cmp = Boolean.compare(a.detached(), b.detached());
+            return cmp != 0 ? cmp : a.clientId().compareTo(b.clientId());
+        });
+        return Collections.unmodifiableList(result);
     }
 
     public int getDetachedSessionCount() {

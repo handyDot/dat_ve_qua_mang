@@ -24,14 +24,21 @@ import com.cinema.server.service.NotificationDispatcher;
 import com.cinema.server.service.PasswordHasher;
 import com.cinema.server.service.SeatHoldExpirationTask;
 import com.cinema.server.service.TicketManager;
+import com.cinema.server.ui.ServerDashboardFrame;
+import com.cinema.server.ui.ServerDashboardModel;
+import com.cinema.server.ui.theme.ServerTheme;
 import com.cinema.shared.enums.PaymentMethod;
 import com.cinema.shared.util.ConsoleEncoding;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.swing.SwingUtilities;
+import java.awt.GraphicsEnvironment;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Điểm khởi chạy chính (Entry Point) của ứng dụng Cinema Server.
@@ -47,6 +54,13 @@ public class ServerApplication {
     private static final Logger log = LoggerFactory.getLogger(ServerApplication.class);
 
     public static void main(String[] args) {
+        boolean headlessArg = args != null && Arrays.stream(args)
+                .anyMatch(arg -> "--headless".equalsIgnoreCase(arg));
+        boolean enableGui = !headlessArg && !Boolean.getBoolean("cinema.server.headless");
+        launch(enableGui);
+    }
+
+    public static void launch(boolean enableGui) {
         log.info("====================================================");
         log.info("  CINEMA TICKET BOOKING SERVER - STARTING UP...     ");
         log.info("====================================================");
@@ -165,8 +179,14 @@ public class ServerApplication {
                         config.getDiscoveryServerName())
                 : null;
 
+        final AtomicReference<ServerDashboardFrame> dashboardRef = new AtomicReference<>();
+
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             log.info("Đang dừng Cinema Server...");
+            ServerDashboardFrame frame = dashboardRef.getAndSet(null);
+            if (frame != null) {
+                SwingUtilities.invokeLater(frame::dispose);
+            }
             if (discoveryServer != null) {
                 discoveryServer.close();
             }
@@ -191,6 +211,31 @@ public class ServerApplication {
                     config.isTlsEnabled() ? "ON" : "OFF",
                     config.getSessionReconnectGraceSeconds(),
                     discoveryServer != null ? "UDP:" + discoveryServer.getActualPort() : "OFF");
+
+            if (enableGui && !GraphicsEnvironment.isHeadless()) {
+                SwingUtilities.invokeLater(() -> {
+                    ServerTheme.install();
+                    ServerDashboardFrame frame = new ServerDashboardFrame(
+                            config,
+                            databaseManager,
+                            sessionRegistry,
+                            seatRepository,
+                            bookingRepository,
+                            () -> System.exit(0)
+                    );
+                    dashboardRef.set(frame);
+                    frame.appendLog(ServerDashboardModel.LogLevel.SUCCESS, String.format(
+                            "Server sẵn sàng | Port=%d (TLS=%s) | UDP=%s | HTTP=%d | Hold TTL=%ds | Grace=%ds",
+                            config.getServerPort(),
+                            config.isTlsEnabled() ? "ON" : "OFF",
+                            discoveryServer != null ? "UDP:" + discoveryServer.getActualPort() : "OFF",
+                            config.getPaymentCallbackPort(),
+                            config.getSeatHoldDurationSeconds(),
+                            config.getSessionReconnectGraceSeconds()
+                    ));
+                    frame.setVisible(true);
+                });
+            }
         } catch (IOException e) {
             log.error("Lỗi khởi động dịch vụ mạng: {}", e.getMessage());
             if (discoveryServer != null) {

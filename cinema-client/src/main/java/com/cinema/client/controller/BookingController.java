@@ -202,10 +202,17 @@ public class BookingController implements AutoCloseable {
 
     public boolean isMyHeldSeat(Seat seat) {
         String myId = connection.getClientId();
-        return seat != null
-                && seat.getStatus() == SeatStatus.HOLDING
-                && myId != null
-                && myId.equals(seat.getHeldByClientId());
+        if (seat == null
+                || seat.getStatus() != SeatStatus.HOLDING
+                || myId == null
+                || seat.getHeldByClientId() == null) {
+            return false;
+        }
+        if (!myId.trim().equals(seat.getHeldByClientId().trim())) {
+            return false;
+        }
+        Instant expiry = seat.getHoldExpiresAt();
+        return expiry == null || expiry.isAfter(Instant.now());
     }
 
     // --- Xác thực tài khoản ---
@@ -311,16 +318,17 @@ public class BookingController implements AutoCloseable {
             return;
         }
         this.countdownTask = countdownExecutor.scheduleAtFixedRate(() -> {
-            long remaining = Duration.between(Instant.now(), expiresAt).getSeconds();
-            if (remaining <= 0) {
+            long remainingMillis = Duration.between(Instant.now(), expiresAt).toMillis();
+            if (remainingMillis <= 0) {
                 stopCountdown();
                 for (ClientEventListener listener : listeners) {
                     listener.onHoldCountdownTick(0);
                     listener.onHoldExpired();
                 }
             } else {
+                long remainingSeconds = (remainingMillis + 999L) / 1000L;
                 for (ClientEventListener listener : listeners) {
-                    listener.onHoldCountdownTick(remaining);
+                    listener.onHoldCountdownTick(remainingSeconds);
                 }
             }
         }, 0, 1, TimeUnit.SECONDS);
